@@ -1,0 +1,216 @@
+"""model.py : the whole engine. Chains dense (projections, small operations, embedding, output layer), kv (memory and attention) and moe (experts) into recorded CUDA graphs and implements api.Engine.
+    e = load_engine(path, ctx=32768, kv="auto", chats=8)          # path: the original .weights file or a .ncut3 cut
+    s = e.new(); logits = e.prefill(s, tokens); logits = e.step([(s, [t])]); e.truncate(s, n); e.free(s)
+    ids = e.generate(s, first_token, n, temp=0.)                  # greedy or by temperature, the token is chosen on the GPU
+One graph per kind of step: (tokens m, chats, last output layer yes/no, expert budget yes/no, rows shared by several prompts yes/no). What changes from step to step lies in ctl and dense.tok, so a graph never changes.
+One logical layer j = dense.add_in -> kv.add_attend -> dense.add_mid -> moe.add (contract: head of engine/dense.py).
+ctl int32 [16] on the GPU: 0 position of the first token | 1 tokens m | 2 expert budget C (0 = exact) | 3 kv flags (unused) | 4 (0 = one sequence, 1 = table dense.tok) | 5 its state slot | 6 bit t: token t must stay exact (spec)
+  | 7 output layer: bit 0 apply mask, bit 1 draw by temperature, bit 2 do not write logits (dense) | 8 bit t: row t holds a token (0 = padding of a shorter chat)"""
+import time, numpy as np, torch
+from cuda.bindings import driver as cu
+from .. import nv
+from . import loader, ref
+from .api import Engine, EngineFull, PIECE, WIDTH, REWIND
+V, D = 200058, 2304; MODE = dict(auto="fp16", fp16="fp16")                             # kv words of the interface -> plan and ring format of kv_cache
+PRICE = {1: 1., 2: 1.35, 4: 1.9, 8: 2.9, 16: 4.9}
+def put(t, a):
+    """host numpy array -> start of a GPU tensor, in stream order. The driver copies small arrays before it returns, so `a` may change at once"""
+    a = np.ascontiguousarray(a); assert a.nbytes <= 65536 and a.nbytes <= t.numel() * t.element_size(); nv.ck(cu.cuMemcpyHtoDAsync(t.data_ptr(), a.ctypes.data, a.nbytes, nv.stream()))
+CHUNK = 16 << 20                                                                                       # PyTorch's store of pinned memory rounds up to a power of two and gives blocks back only for the same size: equal chunks waste little and are used again
+class Saved:
+    """a sequence outside the places on the card (Model.save): its own stores one after another in pinned chunks, the rest in kv. cpu: bytes of host memory, as really allocated"""
+    def __init__(s, kv, size): s.kv = kv; s.c = [torch.empty(CHUNK if a + CHUNK <= size else max(1 << 20, 1 << (size - a - 1).bit_length()), dtype=torch.uint8, pin_memory=True) for a in range(0, size, CHUNK)]; s.cpu = sum(len(c) for c in s.c)
+    def move(s, views, out):
+        """views on the card -> chunks (out) or back, queued in stream order"""
+        at = 0
+        for v in views:
+            whole = v.is_contiguous(); f = (v if whole else v.contiguous() if out else torch.empty_like(v)).view(-1).view(torch.uint8); a = 0
+            while a < len(f): k = min(len(f) - a, CHUNK - at % CHUNK); x, y = s.c[at // CHUNK][at % CHUNK:at % CHUNK + k], f[a:a + k]; (x if out else y).copy_(y if out else x, non_blocking=True); a += k; at += k
+            if not whole and not out: v.copy_(f.view(v.dtype).view(v.shape))
+class Model(Engine):
+    vocab = V; widths = (1, 2, 4, 8, 16)
+    def __init__(s, raw, ctx=32768, kv="auto", chats=8, cut=None, hot=0., exact=False, piece=512, layers=48, no_moe=False, share=0):
+        """cut: unit mask bool [24, 128, 1152] on top of the file. piece: most tokens per launch while reading a prompt (about 390 KB of buffers each, counted from the parts' shapes). hot: share of all 3,072 experts kept unpacked at 4 bits a weight (exact, same results), if that is faster. exact: attention steps in fp32 throughout (for comparisons). layers < 48, no_moe: only for tests.
+        share: rows of the largest launch that several prompts read together (docs/PREFILL_MANY.md), 0 = never; the buffers then hold that many rows"""
+        from .dense import Dense; from .kv_cache import KV; from .moe import MoE
+        torch.cuda.init(); s.raw, s.max_ctx, s.mode, s.chats, s.piece, s.nl = raw, ctx, kv, chats, piece, layers; s.ctl = torch.zeros(16, dtype=torch.int32, device="cuda"); s.mixed = tuple(range(128, share + 1, 64)) if chats > 1 else (); s.many = min(chats, WIDTH) if s.mixed else 1; room = max(16, piece, *s.mixed); more = dict(many=s.many) if s.mixed else {}; t0 = time.time(); s.mem = {}; a = torch.cuda.memory_allocated()
+        def part(name, f): nonlocal a; x = f(); b = torch.cuda.memory_allocated(); s.mem[name] = b - a; a = b; return x
+        s.dense = part("dense", lambda: Dense(raw, s.ctl, slots=chats, mmax=room, **more)); warm = hot_list(raw, hot) if hot else None; s.moe = None if no_moe else part("experts", lambda: MoE(raw, cut=cut, hot=warm, widths=s.widths[:4], many=room))
+        s.kv = part("kv", lambda: KV(torch.stack([raw.side(f"layers.{l}.self_attn.relative_position_bias.proj") for l in range(24)]), ctx, mode=MODE[kv], ring="fp16", slots=chats, **more, **(dict(exact=True) if exact else {}))); torch.cuda.empty_cache()
+        s.fin = [raw.side(n).cuda() for n in ("final_input.query", "norm.weight")] + [raw.side("layers.23.post_mlp_convolution.conv1d.weight").cuda()[:, 0]]
+        s.saved = set(); s.slot, s.next, s.G, s.n = {}, 0, {}, dict(launches=0, steps=0, prefill_tokens=0, step_tokens=0, load_seconds=round(time.time() - t0, 1), graph_seconds=0.)
+    # ---- graphs
+    def chain(s, g, m, chats=1, head=True, budget=False, stage=None, shared=False):
+        """appends one forward pass to g. shared: the rows belong to several prompts, as dense.tok, dense.last and kv.runs say. stage(name, j) is called before every part (timing and tests)"""
+        d, st = s.dense, stage or (lambda *a: None); pick = None; S = dict(shared=True) if shared else {}
+        if budget: from .speculator import BudgetPick; p = BudgetPick(s.ctl); pick = p.add if hasattr(p, "add") else p
+        st("embed", 0); d.add_embed(g, m)
+        for j in range(s.nl):
+            st("in", j); d.add_in(g, j, m, **S); st("attend", j); s.kv.add_attend(g, j, d.q, d.k, d.v, d.rel, d.sink, d.att, m, chats=chats)
+            if m > 16: s.kv.add_append(g, j, d.k, d.v, m)
+            st("mid", j); d.add_mid(g, j, m, **S); st("moe", j); s.moe.add(g, j, d.x, d.moe, m, pick=pick)
+        if head: st("head", 48); d.add_head(g, m, **S)
+        else: d.add_tail(g, m, **S)
+        st("end", 48); return g
+    def graph(s, m, chats=1, head=True, budget=False, shared=False):
+        k = (m, chats, head, budget, shared)
+        if k not in s.G: t = time.time(); s.G[k] = s.chain(nv.Graph(), m, chats, head, budget, shared=shared).done(); s.n["graph_seconds"] += time.time() - t
+        return s.G[k]
+    def warm(s, budget=False):
+        """records and uploads every graph that step and prefill can use: all widths with all chat counts this engine has places for, all prompt pieces, alone and shared; budget: also with an expert budget. hidden states need no graph of their own.
+        Call before the first request: otherwise compiling and recording happen inside it. -> dict(graphs, seconds, MiB)"""
+        t, a = time.time(), torch.cuda.mem_get_info()[0]; top = next(x for x in s.widths if x >= min(s.chats, WIDTH)); big = s.sizes()
+        K = [(m, c, True, b) for b in ((False, True) if budget else (False,)) for m in s.widths for c in s.widths if c <= min(m, top)] + [(m, 1, True, False) for m in big if m > WIDTH] + [(big[-1], 1, False, False)] + [(m, 1, True, False, True) for m in s.mixed]
+        [nv.ck(cu.cuGraphUpload(s.graph(*k).x, nv.stream())) for k in K]; nv.sync(); return dict(graphs=len(s.G), seconds=round(time.time() - t, 1), MiB=(a - torch.cuda.mem_get_info()[0]) >> 20)
+    def _run(s, items, m, width, head=True, budget=0, flags=0):
+        """items [(slot, tokens)]; chat i owns rows i * width .. of the m rows of the graph"""
+        c = m // width; ctl = np.zeros(16, np.int32); ids = np.zeros(m, np.int32); ctl[1] = m if c > 1 else len(items[0][1]); ctl[2], ctl[7] = budget, flags; ctl[6] = sum(1 << i * width for i in range(len(items))) if m <= 16 else 0; ctl[8] = sum(((1 << len(t)) - 1) << i * width for i, (_, t) in enumerate(items)) if m <= 16 else -1
+        if c > 1:
+            tok = np.zeros((m, 4), np.int32); tok[:, 3] = 1; ctl[4] = 1
+            for i, (sl, t) in enumerate(items): a = i * width; n = len(t); tok[a:a + n] = [(sl, s.kv.length(sl) + x, a, 0) for x in range(n)]; ids[a:a + n] = t
+            put(s.dense.tok, tok)
+        else: ctl[0], ctl[5] = s.kv.length(items[0][0]), items[0][0]; ids[:len(items[0][1])] = items[0][1]
+        put(s.ctl, ctl); put(s.dense.ids, ids); n = [(sl, len(t)) for sl, t in items]
+        try: s.kv.begin(n, width=width)
+        except torch.cuda.OutOfMemoryError as e: raise EngineFull(str(e)[:200]) from e
+        s.graph(m, c, head, bool(budget)).launch(); s.kv.end(n); s.n["launches"] += 1
+    def _run_shared(s, items):
+        """items [(slot, tokens)], more than 16 tokens each: one launch, every chat in a run of rows of its own that starts at a multiple of 32 -> first row of every chat"""
+        if sum(-(-len(t) // 32) * 32 for _, t in items) > (s.mixed[-1] if s.mixed else 0): raise ValueError(f"{sum(-(-len(t) // 32) * 32 for _, t in items)} rows: a shared launch has at most {s.mixed[-1] if s.mixed else 0}")
+        up = lambda n: -(-n // 32) * 32; at = np.cumsum([0] + [up(len(t)) for _, t in items]).tolist(); m = next(x for x in s.mixed if x >= at[-1]); tok = np.zeros((m, 4), np.int32); tok[:, 3] = 1; ids = np.zeros(m, np.int32); last = np.full(WIDTH, -1, np.int32); ctl = np.zeros(16, np.int32); ctl[1], ctl[4], ctl[8] = m, 1, -1
+        for i, (a, (sl, t)) in enumerate(zip(at, items)): n = len(t); p = s.kv.length(sl); tok[a:a + n] = np.stack([np.full(n, sl), np.arange(p, p + n), np.full(n, a), np.zeros(n)], 1); ids[a:a + n] = t; last[i] = a + n - 1
+        n = [(sl, len(t)) for sl, t in items]
+        try: s.kv.begin(n, rows=at[:-1])
+        except torch.cuda.OutOfMemoryError as e: raise EngineFull(str(e)[:200]) from e
+        put(s.ctl, ctl); put(s.dense.tok, tok); put(s.dense.ids, ids); put(s.dense.last, last); s.graph(m, shared=True).launch(); s.kv.end(n); s.n["launches"] += 1; return at[:-1]
+    def _reserve(s, items):
+        """before the first launch of a call: room for all of them. Otherwise memory could run out between two launches, when the first tokens are already read"""
+        try: s.kv.reserve(items)
+        except torch.cuda.OutOfMemoryError as e: raise EngineFull(str(e)[:200]) from e
+    # ---- sequences
+    def _slot(s, h):
+        if h not in s.slot: raise ValueError(f"no sequence {h}")
+        return s.slot[h]
+    def new(s, kv="auto"):
+        if kv not in ("auto", s.mode) and MODE.get(kv) != MODE[s.mode]: raise ValueError(f"this engine was loaded with kv={s.mode}")
+        if None not in s.kv.seq: raise EngineFull(f"all {s.chats} places for sequences are taken")
+        s.slot[s.next] = s.kv.new(); s.next += 1; return s.next - 1
+    def free(s, h): s.kv.free(s._slot(h)); del s.slot[h]
+    def length(s, h): return s.kv.length(s._slot(h))
+    def _check(s, h, n):
+        i = s._slot(h); q = s.kv.seq[i]
+        if not (n == 0 or q["high"] - REWIND <= n <= q["P"]): raise ValueError(f"a sequence of {q['P']} tokens (longest {q['high']}) cannot go back to {n}")
+        return i
+    def fork(s, h, n):
+        i = s._check(h, n)
+        if n == 0: return s.new()
+        if None not in s.kv.seq: raise EngineFull(f"all {s.chats} places for sequences are taken")
+        t = s.kv.fork(i, n)
+        for r in s.dense.ring.values(): [x[t].copy_(x[i]) for x in vars(r).values()]
+        s.slot[s.next] = t; s.next += 1; return s.next - 1
+    def _own(s, i, high): return s.kv.parts(i, high) + [x[i] for r in s.dense.ring.values() for x in vars(r).values()]
+    def saved_size(s, h): i = s._slot(h); n = sum(v.nbytes for v in s._own(i, s.kv.seq[i]["high"])); return -(-n // CHUNK) * CHUNK
+    def save(s, h):
+        """the caller does not wait for the copies, and later launches of this sequence do not disturb them (one stream)"""
+        i = s._slot(h); V = s._own(i, s.kv.seq[i]["high"]); r = s.kv.hold(i)
+        try: b = Saved(r, sum(v.nbytes for v in V))
+        except RuntimeError as e: s.kv.drop(r); raise EngineFull(f"no CPU memory for a snapshot: {str(e)[:200]}") from e
+        try: b.move(V, True)
+        except torch.cuda.OutOfMemoryError as e: s.kv.drop(r); raise EngineFull(f"no room for the work copy of a snapshot: {str(e)[:200]}") from e
+        s.saved.add(b); return b
+    def load(s, b, n):
+        if b not in s.saved: raise ValueError("this blob was dropped")
+        P, high = b.kv["P"], b.kv["high"]
+        if not (0 < n <= P and n >= high - REWIND): raise ValueError(f"a sequence of {P} tokens (longest {high}) cannot go back to {n}")
+        if None not in s.kv.seq: raise EngineFull(f"all {s.chats} places for sequences are taken")
+        t = s.kv.seq.index(None)                                                                 # the place that take() will use
+        try: s.kv.take(b.kv); b.move(s._own(t, high), False)
+        except torch.cuda.OutOfMemoryError as e: s.kv.seq[t] is None or s.kv.free(t); raise EngineFull(f"no room for the work copy of a snapshot: {str(e)[:200]}") from e
+        s.slot[s.next] = t; s.next += 1; n < P and s.kv.truncate(t, n); return s.next - 1
+    def drop(s, b): s.saved.remove(b); s.kv.drop(b.kv)
+    def truncate(s, h, n):
+        i = s._check(h, n)
+        if n == 0: s.kv.free(i); s.slot[h] = s.kv.new()
+        else: s.kv.truncate(i, n)
+    # ---- running
+    def prefill(s, h, tokens, loop_exit=False, hidden=False):
+        """hidden=True: also [len(tokens), 4, 2304], the outputs of logical layers 17, 29, 41 and the final state of every token"""
+        i = s._slot(h); n = len(tokens); tokens = [int(t) for t in tokens]
+        if loop_exit: raise ValueError("loop_exit is not built into the graphs")
+        if not 1 <= n <= PIECE: raise ValueError(f"{n} tokens: 1..{PIECE} in one call")
+        if s.kv.length(i) + n > s.max_ctx: raise ValueError("the context is full")
+        taps = []; w = [x for x in s.sizes()]; a = 0; s._reserve([(i, n, (n - 1) % w[-1] + 1)])
+        while a < n:
+            left = n - a; m = next((x for x in w if x >= left), w[-1]); k = min(left, m); last = a + k == n; old = s._before(i) if hidden else None; s._run([(i, tokens[a:a + k])], m, m, head=last)
+            if hidden: taps.append(s.taps(k, old))
+            a += k
+        s.n["prefill_tokens"] += n; y = s.dense.head.logits[k - 1 if m <= 16 else 0].clone(); return (y, torch.cat(taps)) if hidden else y
+    def prefill_many(s, items, hidden=False):
+        """pieces of several prompts in one launch (api.py). At most `piece` tokens each: prefill would read a longer one in two launches, and the place of the cut can change bits"""
+        it = [(s._slot(h), [int(x) for x in t]) for h, t in items]; n = [len(t) for _, t in it]; rows = sum(-(-x // 32) * 32 for x in n)
+        if not s.mixed or not 1 <= len(it) <= s.many or len({i for i, _ in it}) < len(it) or min(n) <= WIDTH or max(n) > s.piece or rows > s.mixed[-1]: raise ValueError(f"pieces of {n} tokens, {rows} rows: 1..{s.many} different sequences, {WIDTH + 1}..{s.piece} tokens each, at most {s.mixed[-1] if s.mixed else 0} rows")
+        if any(s.kv.length(i) + len(t) > s.max_ctx for i, t in it): raise ValueError("the context is full")
+        s._reserve([(i, len(t), len(t)) for i, t in it]); old = [s._before(i) for i, _ in it] if hidden else None; at = s._run_shared(it); s.n["prefill_tokens"] += sum(n); y = s.dense.head.logits[:len(it)].clone()
+        return (y, [s.taps(k, o, a) for a, k, o in zip(at, n, old)]) if hidden else y
+    def sizes(s): return list(s.widths) + [x for x in (32, 64, 128, 256, 512, 1024, 2048) if x <= s.piece]
+    def _before(s, i):
+        """the expert outputs of layer 47 for the 3 tokens before the next one (its convolution needs them), read before a launch overwrites them"""
+        p = s.kv.length(i); r = s.dense.ring[47].mlp[i]; return torch.stack([r[q % len(r)] if q >= 0 else torch.zeros_like(r[0]) for q in range(p - 3, p)])
+    def taps(s, m, old=None, a=0):
+        """outputs of layers 17, 29, 41 and the final state of the last launch, [m, 4, 2304], rows a .. a + m - 1. old: long pieces compute the final state of their last token only, so it is made here for all, in PyTorch, from the buffers that the launch left (_before)"""
+        d, z = s.dense, slice(a, a + m); f = d.final[z] if old is None else None
+        if old is not None: h = d.R[z] + ref.conv(d.moe[z], old, s.fin[2]); f = ref.rms(ref.residual(s.fin[0], torch.stack([x[z] for x in (d.E, d.H6, d.H12[2], d.H18)], 1), h)) * s.fin[1]
+        return torch.stack([x[z] for x in (d.F[0], d.F[1], d.H18)] + [f], 1)
+    def _groups(s, items):
+        """splits a step into launches, the cheapest way for chats ordered by length: [(places in items, width, m)]. PRICE: rough cost of a launch of m tokens, only used to choose"""
+        idx = sorted(range(len(items)), key=lambda i: -len(items[i][1])); up = lambda n: next(x for x in s.widths if x >= n); best = [(0., [])]
+        for b in range(1, len(idx) + 1):
+            o = []
+            for a in range(b):
+                w = up(len(items[idx[a]][1])); m = w * up(b - a)
+                if m <= WIDTH: o.append((best[a][0] + PRICE[m], best[a][1] + [(sorted(idx[a:b]), w, m)]))
+            best.append(min(o, key=lambda x: x[0]))
+        return best[-1][1]
+    def step(s, items, mask=None, budget=0, hidden=False):
+        it = [(s._slot(h), [int(x) for x in t]) for h, t in items]; n = [len(t) for _, t in it]
+        if not it or min(n) < 1 or sum(n) > WIDTH or len({i for i, _ in it}) < len(it): raise ValueError("1..16 tokens in all, every sequence once, no empty list")
+        if 0 < budget < 8: raise ValueError("an expert budget must be 0 (exact) or at least 8")
+        if any(s.kv.length(i) + len(t) > s.max_ctx for i, t in it): raise ValueError("the context is full")
+        s._reserve([(i, len(t), len(t)) for i, t in it]); start = np.cumsum([0] + n); y = [None] * len(it); tap = [None] * len(it)
+        for idx, w, m in s._groups(it):
+            if mask is not None:
+                M = torch.as_tensor(mask.astype(np.int64) if isinstance(mask, np.ndarray) else mask); M = torch.where(M >= 1 << 31, M - (1 << 32), M).int() if M.dtype == torch.int64 else M.view(torch.int32); [s.dense.head.mask[a * w:a * w + n[i]].copy_(M[start[i]:start[i + 1]]) for a, i in enumerate(idx)]
+            s._run([it[i] for i in idx], m, w, budget=budget, flags=int(mask is not None))
+            T = s.taps(m) if hidden else None
+            for a, i in enumerate(idx): y[i] = s.dense.head.logits[a * w:a * w + n[i]]; y[i] = y[i].clone(); tap[i] = T[a * w:a * w + n[i]] if hidden else None
+        s.n["steps"] += 1; s.n["step_tokens"] += sum(n); y = y[0] if len(y) == 1 else torch.cat(y); return (y, torch.cat(tap)) if hidden else y
+    def generate(s, h, token, n, temp=0., seed=0):
+        """appends token and n - 1 more, each chosen on the GPU: the best one, or drawn from softmax(logits / temp) by (seed, place). -> n new token ids; the last one is not fed"""
+        i = s._slot(h); out = []; hd = s.dense.head
+        for k in range(n):
+            if temp: put(hd.how, np.array([1 / temp, -1e30, 0, 0], np.float32)); put(hd.seed, np.array([seed, s.kv.length(i)], np.int32))
+            s._run([(i, [token])], 1, 1, flags=4 | (2 if temp else 0)); token = hd.winners(1)[0]; out.append(token); s.n["steps"] += 1; s.n["step_tokens"] += 1
+        return out
+    # ---- facts
+    def cost(s, n, kv="auto"): k = s.kv; per = sum(t[:, 0].numel() * t.element_size() for t in (k.ring, k.scale, k.hot, k.near)); return per + k.page * -(-max(0, n - 320) // 64)
+    def stats(s):
+        k = s.kv; per = sum(t[:, 0].numel() * t.element_size() for t in (k.ring, k.scale, k.hot, k.near)); used = per * len(s.slot) + k.page * int((k.refs > 0).sum()); free = torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 0
+        mine = {p for i in s.slot.values() for p in k.seq[i]["pages"]}; only = {p for b in s.saved for p in b.kv["pages"]} - mine
+        return dict(s.n, saved=len(s.saved), saved_cpu=sum(b.cpu for b in s.saved), saved_card=len(only) * k.page, kv_used=used, kv_limit=per * s.chats + k.page * len(k.refs) + max(0, free - (300 << 20)), memory=dict(s.mem, kv=k.vram()), graphs=len(s.G))
+    def timings(s, m=1, reps=30, context=64):
+        """milliseconds of every kind of part in a step of m tokens (launched one by one, so without the graph's saving), of the whole chain launched directly and as a graph. Uses and clears one sequence of `context` tokens"""
+        h = s.new(); i = s.slot[h]; ids = (list(range(1000, 9000)) * (context // 8000 + 1))[:context]; [s.prefill(h, ids[a:a + PIECE]) for a in range(0, context, PIECE)]; s._run([(i, list(range(2000, 2000 + m)))], m, m); s.kv.truncate(i, context); T = {}
+        for _ in range(reps):
+            s.kv.begin([(i, m)], width=m); E = []
+            def stage(name, j): e = torch.cuda.Event(enable_timing=True); e.record(); E.append((name, e))
+            s.chain(nv.Direct(), m, stage=stage); nv.sync(); one = {}
+            for (name, a), (_, b) in zip(E, E[1:]): one[name] = one.get(name, 0.) + a.elapsed_time(b)
+            [T.setdefault(k, []).append(v) for k, v in one.items()]
+        out = {k: float(np.median(v)) for k, v in T.items()}; out["sum of parts"] = sum(out.values()); s.kv.begin([(i, m)], width=m); g = s.graph(m); out["graph"] = nv.time_ms(g.launch, reps, 3); s.free(h); return {k: round(v, 4) for k, v in out.items()}
+def hot_list(raw, share):
+    """at most this share of the experts, unpacked to 4 bits (code 9 of moe.py, exact), and only those whose measured time gets shorter by it (formats.choose_hot says so in one line). None = nothing is gained"""
+    from . import formats; P = formats.choose_hot(raw, share); return (9, [sorted(e for l, e in P if l == k) for k in range(24)]) if P else None
+def load_engine(path=None, ctx=32768, kv="auto", hot_experts=0., chats=8, cut=None, piece=512, exact=False, share=None, **test):
+    """path: weights file or .ncut3; cut: file with a unit mask for it (loader.load_cut). hot_experts: share of experts kept unpacked (exact); 0 = none. share: see Model; None = 640 rows, or 0 where pieces do not have the usual 512 tokens"""
+    if kv not in MODE: raise ValueError(f"kv={kv} is not in this release: only {', '.join(MODE)} (16 bits a number)")
+    raw = loader.Raw(path or loader.SRC); return Model(raw, ctx=ctx, kv=kv, chats=chats, cut=loader.load_cut(cut) if cut else None, piece=piece, hot=hot_experts, exact=exact, share=(640 if piece == 512 else 0) if share is None else share, **test)

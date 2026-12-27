@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.so
+*.pt
+*.weights
+*.ncut3
+results/
+logs/

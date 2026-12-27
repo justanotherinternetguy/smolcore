@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smolcore"
+version = "0.4.0"
+description = "CUDA inference engine for smoltrino and Neutrino-2. Powered by Neutrino, Fermion Research"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+  "torch>=2.16,<3",
+  "numpy>=2",
+  "cuda-bindings>=13,<14",
+  "tokenizers>=0.23,<1",
+  "jinja2>=3.1",
+  "llguidance>=1.11,<2",
+  "ziglang>=0.17",
+  "huggingface_hub>=1",
+]
+
+[project.urls]
+Homepage = "https://internetguy.dev/smoltrino.html"
+Repository = "https://github.com/justanotherinternetguy/smolcore"
+
+[project.scripts]
+smolcore = "cuda_engine.serve:main"
+
+[tool.setuptools]
+packages = ["cuda_engine", "cuda_engine.engine", "cuda_engine.tests"]
+
+[tool.setuptools.package-data]
+cuda_engine = ["csrc/*", "assets/tokenizer/*"]
