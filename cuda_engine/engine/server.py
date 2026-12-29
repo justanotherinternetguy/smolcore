@@ -39,6 +39,11 @@ def about(name):
     return "" if name == MODEL_NAME else f"{name}: a smaller version of Neutrino-2, the model by Fermion Research. Not made or endorsed by Fermion Research."
 
 
+def history(kv):
+    """the line of the start message on how the history is stored, with its line end; 16 bits: nothing"""
+    return "" if kv in ("auto", "fp16") else f"history: {kv}, old tokens with 4 bits. Answers are close to those of 16 bits but not the same\n"
+
+
 def page(name): return PAGE.replace("@MODEL@", "Neutrino-2" if name == MODEL_NAME else html.escape(name), 1).replace("@ABOUT@", f"<p>{html.escape(about(name))}</p>" if about(name) else "", 1)
 
 

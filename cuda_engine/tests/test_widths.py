@@ -1,8 +1,8 @@
 """test_widths.py : do the numbers of one token depend on how many tokens share its step? Guessing ahead is only exact if they do not (docs/AUDIT_FIXES.md, item 2).
   python -m cuda_engine.tests.test_widths parts    # which part: the same 16 tokens one by one, then in steps of m; before every part all its inputs are replaced by those of the run one by one, so a difference belongs to that part alone
-  python -m cuda_engine.tests.test_widths          # the whole engine: torch.equal of all logits for steps of 2, 4, 8, 16 right tokens, of right tokens with wrong ones behind them, and of chats that share a step
+  python -m cuda_engine.tests.test_widths          # the whole engine: torch.equal of all logits for steps of 2, 4, 8, 16 right tokens, of right tokens with wrong ones behind them, and of 1, 3, 7 and 15 more chats that share the step (the chat looked at first, then last)
 Last line WIDTHS-TEST-OK, or WIDTHS-TEST-FAILED with exit code 1. On the GPU: PRIO=1 bash gpu.sh 120 '...'"""
-import sys, torch
+import gc, sys, torch
 from cuda_engine import nv
 from cuda_engine.engine import model
 from cuda_engine.tests import golden
@@ -35,16 +35,23 @@ def parts(widths=(2, 4, 8, 16)):
         print(f"steps of {m}:", "every part gives the same bits" if not now["out"] else "")
         for (part, k), (n, L, r) in now["out"].items(): print(f"   {part:7s} {k:7s} {n:4d} rows of {N * (48 if part != 'head' and part != 'embed' else 1)} differ | relative {r:.1e} | layers {sorted(L)[:12]}{' ...' if len(L) > 12 else ''}", flush=True)
 def whole(n=128, widths=(2, 4, 8, 16)):
-    e = model.load_engine(ctx=2048, chats=4); T = golden.tokens(3).tolist(); X = T[P:P + n]; ok = True
-    def read(m, wrong=0, others=0):
-        s = e.new(); e.prefill(s, T[:P]); out = []; o = [e.new() for _ in range(others)]; [e.prefill(x, T[50 * k:50 * k + 90 + k]) for k, x in enumerate(o)]
-        for i in range(0, n, m):
-            c = e.length(s); y = e.step([(s, X[i:i + m] + [(x * 7 + 13) % 150000 + 1000 for x in X[i:i + wrong]])] + [(x, [777 + k]) for k, x in enumerate(o)]); out.append(y[:m].cpu()); e.truncate(s, c + m) if wrong else None
-        [e.free(x) for x in (s, *o)]; return torch.cat(out)
-    a = read(1); two = a.topk(2, -1).values; gap = two[:, 0] - two[:, 1]
-    for name, k in [("one by one again", dict(m=1))] + [(f"{m} right tokens a step", dict(m=m)) for m in widths] + [(f"1 right token, {w} wrong ones behind it", dict(m=1, wrong=w)) for w in (1, 3, 7, 15)] + [("one by one, 1 more chat in the step", dict(m=1, others=1)), ("one by one, 3 more chats in the step", dict(m=1, others=3))]:
-        b = read(**k); d = (a - b).abs().amax(-1); f = a.argmax(-1) != b.argmax(-1); same = torch.equal(a, b); ok &= same; p, q = torch.log_softmax(a.double(), -1), torch.log_softmax(b.double(), -1)
-        print(f"{'ok  ' if same else 'FAIL'} {name:40s} bit-equal at {int((d == 0).sum())} of {n} places | largest logit difference {float(d.max()):.1e} | KL mean {float((p.exp() * (p - q)).sum(-1).mean()):.1e} | best token changed {int(f.sum())}" + (f", there the best two were {[round(float(x), 4) for x in gap[f]][:6]} apart" if f.any() else ""), flush=True)
+    """two engines after another: 8 places, as the server has by default, then 16, the most it takes. Everything is compared with the first engine's steps of one token, one chat alone"""
+    T = golden.tokens(3).tolist(); X = T[P:P + n]; ok = True; a = None; alone = [("one by one again", dict(m=1))]
+    full = lambda c: [(f"one by one, {c} more chats, {w} in the step", dict(m=1, others=c, last=w == "last")) for w in ("first", "last")]
+    eight = alone + [(f"{m} right tokens a step", dict(m=m)) for m in widths] + [(f"1 right token, {w} wrong ones behind it", dict(m=1, wrong=w)) for w in (1, 3, 7, 15)] + [("one by one, 1 more chat in the step", dict(m=1, others=1)), ("one by one, 3 more chats in the step", dict(m=1, others=3))] + full(7) + [("2 a step, 7 more chats with 2 each", dict(m=2, others=7, each=2, last=True))]
+    for places, cases in ((8, eight), (16, [("one by one, engine with 16 places", dict(m=1))] + full(15))):
+        e = model.load_engine(ctx=2048, chats=places)
+        def read(m, wrong=0, others=0, last=False, each=1):
+            """the logits of the n tokens, read m at a time. others: chats of other lengths in the same step, `each` tokens a step; last: the chat that is looked at stands behind them"""
+            s = e.new(); e.prefill(s, T[:P]); out = []; o = [e.new() for _ in range(others)]; [e.prefill(x, T[50 * k:50 * k + 90 + k]) for k, x in enumerate(o)]
+            for i in range(0, n, m):
+                c = e.length(s); me = [(s, X[i:i + m] + [(x * 7 + 13) % 150000 + 1000 for x in X[i:i + wrong]])]; them = [(x, [777 + k + 16 * q for q in range(each)]) for k, x in enumerate(o)]; y = e.step(them + me if last else me + them); out.append((y[-m - wrong:] if last else y)[:m].cpu()); e.truncate(s, c + m) if wrong else None
+            [e.free(x) for x in (s, *o)]; return torch.cat(out)
+        if a is None: a = read(1); two = a.topk(2, -1).values; gap = two[:, 0] - two[:, 1]
+        for name, k in cases:
+            b = read(**k); d = (a - b).abs().amax(-1); f = a.argmax(-1) != b.argmax(-1); same = torch.equal(a, b); ok &= same; p, q = torch.log_softmax(a.double(), -1), torch.log_softmax(b.double(), -1)
+            print(f"{'ok  ' if same else 'FAIL'} {name:40s} bit-equal at {int((d == 0).sum())} of {n} places | largest logit difference {float(d.max()):.1e} | KL mean {float((p.exp() * (p - q)).sum(-1).mean()):.1e} | best token changed {int(f.sum())}" + (f", there the best two were {[round(float(x), 4) for x in gap[f]][:6]} apart" if f.any() else ""), flush=True)
+        del e; gc.collect(); torch.cuda.empty_cache()
     return ok
 if __name__ == "__main__":
     if sys.argv[1:2] == ["parts"]: parts(); print("WIDTHS-PARTS-DONE")

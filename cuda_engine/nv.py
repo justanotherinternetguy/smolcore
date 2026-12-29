@@ -36,6 +36,7 @@ def _args(a):
         elif isinstance(x, i64): v.append(int(x)); t.append(C.c_int64)
         elif isinstance(x, (f32, float)): v.append(float(x)); t.append(C.c_float)
         elif isinstance(x, (i32, int)): v.append(int(x)); t.append(C.c_int32)
+        elif isinstance(x, C.Structure): v.append(x); t.append(None)                       # by value
         else: raise TypeError(f"argument {type(x)}: use a tensor, nv.i32, nv.i64 or nv.f32")
     return tuple(v), tuple(t)
 class Fn:

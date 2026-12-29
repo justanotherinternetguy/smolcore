@@ -116,6 +116,61 @@ class GChat:
         r = torch.cat([s.tok[:k].double(), s.prob[:k].double()]).tolist(); n = next((i for i, p in enumerate(r[k:]) if p <= 0), k); return [int(s.h.ids[int(t)]) for t in r[:n]], r[k:k + n]
 
 
+def _more(s, k, guide=None):
+    """GChat.guesses: a generator that makes ONE guess each time it is asked, (token, probability), at most k; it ends where propose() would end. Between two guesses other chats may guess (each has its own places and graphs), but this chat must not be fed.
+    One after the other only (mode ar)"""
+    assert s.h.mode == "ar"
+    if s.at < 0 or s.at != s.len - 2: return
+    g = guide.copy() if guide is not None else None
+    s.set(s.at, 0, g is not None); s.allow(g); s.emb.copy_(s.h.token(s.last)); s.run("first", lambda x: s.graph_pass(x, False))
+    for n in range(min(k, SLOTS)):
+        if n: s.allow(g); s.run("later", lambda x: s.graph_pass(x, True))
+        j, p = torch.stack([s.tok[n].double(), s.prob[n].double()]).tolist()
+        if p <= 0: return
+        t = int(s.h.ids[int(j)]); yield t, p
+        if g is not None:
+            if t in ENDS: return
+            g.consume([t])
+GChat.guesses = torch.no_grad()(_more)
+
+
+class Shared:
+    """the first guess of up to B chats of one helper in one pass (csrc/draft_share.cu). The table says where every chat's own things lie and is written by the CPU before the launch, so that the recorded graph stays valid whichever chats come. The chats are only read"""
+    def __init__(s, h, B):
+        assert h.mode == "ar"; z = lambda *n, t=torch.float32: torch.zeros(*n, dtype=t, device="cuda"); s.h, s.B = h, B; n = 4 * B + 2 * B * h.nl; s.tab = z(n, t=torch.int64); s.host = torch.zeros(n, dtype=torch.int64, pin_memory=True); s.w = s.host.numpy(); s.x, s.nx, s.hy = (z(B, C) for _ in range(3)); s.out = z(2 * B, t=torch.int32)
+        s.y, s.Z, s.o, s.gu, s.d, s.lg = z(B, 5120), z(B, 3072), z(2, B, C), z(B, 18432), z(4, B, C), z(B, h.rows); M = {c: nv.Module("csrc/draft_share.cu", D=dict(B=B, COLS=c)) for c in (C, 1536)}; g = nv.Graph(); b1 = (256, 1, 1); p, v = h.plan, h.v; nil = nv.i64(0); f = M[C].fn; s.mods = M; at = lambda i: s.tab[i:]
+        def mat(W, rows, x, y, total=C, cols=C, up=None, stride=None): g.add(M[cols].fn("mat4"), (rows // 64, total // cols, 1), (128, 1, 1), [W[0], W[1], h.lev, x, up if up is not None else nil, y, total, stride or total])
+        g.add(f("front"), (B, 1, 1), b1, [s.tab, v["gate_tgt"], v["step_bias"] if p.bias_first else nil, h.L[0]["input_layernorm"], s.x, s.nx])
+        for i, l in enumerate(h.L):
+            mat(l["qkv"], 5120, s.nx, s.y); g.add(f("look"), (B, 24, 1), b1, [s.y, l["q_norm"], l["k_norm"], at(4 * B + 2 * B * i), s.Z, l["window"], s.tab]); mat(l["o"], C, s.Z, s.o, 3072, 1536); g.add(f("gather"), (B, 1, 1), b1, [s.x, s.o, 2, l["post_attention_layernorm"], s.nx])
+            mat(l["gu"], 18432, s.nx, s.gu); mat(l["dn"], C, s.gu, s.d, 9216, C, s.gu.view(-1)[9216:], 18432); g.add(f("gather"), (B, 1, 1), b1, [s.x, s.d, 4, h.L[i + 1]["input_layernorm"] if i + 1 < h.nl else v["norm"], s.nx])
+        g.add(f("rot"), (B, 1, 1), b1, [s.nx, h.sign, h.O, s.hy]); mat(h.head, h.rows, s.hy, s.lg); g.add(f("pick"), (B, 1, 1), b1, [s.lg, h.rows, h.S, s.out, s.tab]); s.g = g.done()
+    def fill(s, chats):
+        """the table: per slot embedding, mixed state, place | oldest place << 32, in use; then per layer and slot the rings K, V"""
+        B, w = s.B, s.w; w[:4 * B] = 0; s.keep = [s.h.token(c.last) for c in chats]                # kept until the next pass: a word outside the shortlist has its embedding in memo, which forgets
+        for b, (c, e) in enumerate(zip(chats, s.keep)):
+            if not hasattr(c, "ptr"): c.ptr = [(k.data_ptr(), v.data_ptr()) for k, v in zip(c.K, c.V)], c.inp.data_ptr()
+            w[4 * b:4 * b + 4] = e.data_ptr(), c.ptr[1], c.at | c.first << 32, 1
+            for i, kv in enumerate(c.ptr[0]): j = 4 * B + 2 * (B * i + b); w[j:j + 2] = kv
+    def go(s, chats):
+        s.fill(chats); s.tab.copy_(s.host, non_blocking=True); s.g.launch(); r = s.out.cpu().numpy(); n = len(chats); return list(zip(r[:n].tolist(), r[s.B:s.B + n].view("f4").tolist()))      # waits here, so the host's table is free again
+@torch.no_grad()
+def _all(s, chats):
+    """GHelper.guess_all: exactly ONE guess for every chat (different chats of this helper, at most 8, no grammar, mode ar), all in one pass -> [(token, probability) or None where propose() returns nothing]. The same first guess as propose(1) of each chat alone up to rounding:
+    2 to 4 chats compute as one does, with 5 to 8 the inputs of the matrices are fp16. The chats are not changed"""
+    assert len(chats) <= 8 and s.mode == "ar" and len({id(c) for c in chats}) == len(chats) and all(c.h is s for c in chats); out = [None] * len(chats); on = [i for i, c in enumerate(chats) if c.at >= 0 and c.at == c.len - 2]
+    if len(on) == 1: t, p = chats[on[0]].propose(1); out[on[0]] = (t[0], p[0]) if t else None
+    if len(on) > 1:
+        for i, (j, p) in zip(on, s.shared(len(on)).go([chats[i] for i in on])): out[i] = (int(s.ids[j]), p) if p > 0 else None
+    return out
+def _shared(s, n):
+    """the recorded pass for n chats; made at its first use. A server calls this before its first chat for 2, 4 and 8, so that no request pays for it"""
+    B = next(b for b in SHARE if b >= n); m = s.__dict__.setdefault("passes", {})
+    if B not in m: m[B] = Shared(s, B)
+    return m[B]
+SHARE = (2, 4, 8); GHelper.guess_all, GHelper.shared = _all, _shared
+
+
 def load(path, room=1024, raw=None):
     """raw: the open weights file of the model that is helped (its embedding and output layer are used); None = the original file in its usual place"""
     from .loader import Raw

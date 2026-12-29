@@ -2,7 +2,7 @@
 Fault found on 26 Dec 2026: only add_head kept the expert outputs of layer 47, so a last launch of 1 to 3 tokens computed its final state from old entries; so did the next one or two steps, steps after going back to such a place, and hidden=True at every later launch. Before every reading the store is filled with junk, so an old entry cannot be right by luck.
   python -m cuda_engine.tests.test_head_ring cpu             no card: the real model.prefill, chain, step, taps and dense.add_head, add_tail on stand-in kernels
   python -m cuda_engine.tests.test_head_ring card            our engine: equal bits; then the same with the old chain (without add_tail)
-  python -m cuda_engine.tests.test_head_ring size [secondsN] the same, then the time of 2,048 tokens with and without the repair, and how large the old error is on practice texts, with what another text left in the store in place of junk
+  python -m cuda_engine.tests.test_head_ring size|kl [secondsN] no check: (size only) the time of 2,048 tokens with and without the repair, and how large the old error is on practice texts, with what another text left in the store in place of junk
 The old chain must differ exactly where a needed token (up to 3 back) lies before the last launch: first word at 513, 514, 515, 1,026, 1,539 tokens, not at 516 and 529; hidden states at every length; 529 taken back to 513, too. Last line HEAD-RING-OK or exit 1"""
 import sys, time, types, numpy as np, torch
 from cuda_engine import nv
@@ -17,10 +17,9 @@ def read(e, ids, n, one, seed=None):
     h = e.new(); r = e.dense.ring[47].mlp[e.slot[h]]; seed is None or r.copy_(10 * torch.randn(r.shape, generator=torch.Generator().manual_seed(seed))); c = n if one else PART
     P = [e.prefill(h, ids[a:min(n, a + c)], hidden=True) for a in range(0, n, c)]; start(n) < n and e.truncate(h, start(n))
     out = [P[-1][0], torch.cat([f for _, f in P])] + [e.step([(h, [ids[start(n) + j]])]) for j in range(3)]; e.free(h); return out
-KEY = (PART, 1, False, False, False)
 def old_graph(e):
     """the launch without output layer as it was before the repair. All other graphs must be recorded already"""
-    new = e.G.pop(KEY); e.dense.add_tail = lambda *a: None; old = e.graph(PART, 1, False); del e.dense.add_tail; e.G[KEY] = new; return new, old
+    global KEY; KEY = next(k for k in e.G if k[:3] == (PART, 1, False)); new = e.G.pop(KEY); e.dense.add_tail = lambda *a: None; old = e.graph(PART, 1, False); del e.dense.add_tail; e.G[KEY] = new; return new, old
 def check(e, ids):
     """equal bits with the repair, the expected differences without it -> True if both hold; and both graphs"""
     ok = True; right = [read(e, ids, n, False, 1) for n in SIZES]; same = lambda x, y: [torch.equal(a, b) for a, b in zip(x, y)]
@@ -38,11 +37,11 @@ def stand_in():
         def launch(s): [f(grid, *args) for f, grid, args in s.L]
     nv.Graph = Rec; M.put = lambda t, a: t.view(-1)[:a.size].copy_(torch.from_numpy(a.copy()).view(-1))
     d = DN.Dense.__new__(DN.Dense); d.ctl, d.tok, d.last, d.ids = (torch.zeros(*n, dtype=torch.int32) for n in ((16,), (2048, 4), (16,), (m,))); d.many, d.moe, d.final, d.fin, d.bufs = 1, z(m, D), z(m, D), None, None; d.ring = {47: NS(mlp=z(2, DN.RING, D))}; d.E, d.H6, d.H18, d.R = (rnd(m, D) for _ in range(4)); d.H12 = [rnd(m, D) for _ in range(3)]; d.F = [rnd(m, D) for _ in range(2)]
-    def ring_save(grid, src, ring, width, ctl, tok, last):
+    def ring_save(grid, src, ring, width, ctl, tok, last=None):
         for x in range(grid[0]):
             t = int(ctl[1]) - 1 - x
             if t >= 0: ring[int(ctl[5]), (int(ctl[0]) + t) % DN.RING] = src[t]
-    def head_in(grid, fin, bufs, rot, best, last, rows):
+    def head_in(grid, fin, bufs, rot, best, last, rows=None):
         c, p0, sl = int(d.ctl[1]), int(d.ctl[0]), int(d.ctl[5]); ring = d.ring[47].mlp; old = ring[sl].clone()
         for x in range(min(grid[0], c)):
             t = c - 1 if last else x; d.final[x] = sum(lag[k] * (d.moe[t - k] if k <= t else old[(p0 + t - k) % DN.RING] if p0 + t >= k else z(D)) for k in range(4))
@@ -82,7 +81,8 @@ def clock(e, G, ids):
 @torch.no_grad()
 def main(how, seconds=52):
     t0 = time.time(); rnd = torch.Generator().manual_seed(5); ids = torch.randint(1000, 190000, (2100,), generator=rnd).tolist()
-    e = stand_in() if how == "cpu" else M.load_engine(ctx=4096, chats=1); print(f"loaded {time.time() - t0:.0f} s", flush=True); ok, G = check(e, ids); print(f"checked {time.time() - t0:.0f} s", flush=True)
-    if how == "size": clock(e, G, ids[:2048]); size(e, G, t0 + seconds)
+    e = stand_in() if how == "cpu" else M.load_engine(ctx=4096, chats=1); print(f"loaded {time.time() - t0:.0f} s", flush=True)
+    if how in ("size", "kl"): [read(e, ids, n, True) for n in SIZES[:3]]; G = old_graph(e); print(f"graphs recorded {time.time() - t0:.0f} s", flush=True); how == "size" and clock(e, G, ids[:2048]); size(e, G, t0 + seconds); print("HEAD-RING-MEASURED"); return True
+    ok = check(e, ids)[0]; print(f"checked {time.time() - t0:.0f} s")
     print("HEAD-RING-OK" if ok else "HEAD-RING-FAILED"); return ok
 if __name__ == "__main__": sys.exit(not main(sys.argv[1], *(int(x[7:]) for x in sys.argv[2:] if x.startswith("seconds"))))

@@ -11,6 +11,12 @@
 typedef unsigned u32; typedef unsigned long long u64; typedef long long i64; typedef signed char i8; typedef unsigned char u8; typedef unsigned short bf16;
 #define DEV __device__ __forceinline__
 #define UNROLL _Pragma("unroll")
+// a * b + c. Prompt kernels (PREFILL) round once, by name, and are compiled with -fmad=false: the compiler may choose nothing (tests/test_rounding.py). Step kernels keep the text, and so the bits, of the release until all are converted together
+#if PREFILL
+#define MAD(a, b, c) fmaf(a, b, c)
+#else
+#define MAD(a, b, c) ((c) + (a) * (b))
+#endif
 #define INF __uint_as_float(0x7F800000u)
 extern __shared__ float sm[];                                                 // shared memory of the launch
 static constexpr int C = 2304, RING = 20; static constexpr float EPS = 1e-6f;
@@ -52,7 +58,7 @@ template<int W, bool BF> DEV void side32(const uint4* B, const float (&x)[8], fl
         const uint4* q = B + warp() * 1024 + lane(); float a[32][1]; UNROLL for (int k = 0; k < 32; k++) a[k][0] = 0;
         UNROLL for (int h = 0; h < 8; h += 2) {
             uint4 v[8]; UNROLL for (int b = 0; b < 8; b++) v[b] = q[(h * 4 + b) * 32];
-            UNROLL for (int b = 0; b < 8; b++) { const u32 w[4] = {v[b].x, v[b].y, v[b].z, v[b].w}; UNROLL for (int j = 0; j < 4; j++) { const float f = BF ? bf(w[j] & 0xFFFF) : __low2float(*(const half2*)&w[j]), g = BF ? __uint_as_float(w[j] & 0xFFFF0000u) : __high2float(*(const half2*)&w[j]); const int k = (b & 3) * 8 + 2 * j; a[k][0] = f * x[h + (b >> 2)] + a[k][0]; a[k + 1][0] = g * x[h + (b >> 2)] + a[k + 1][0]; } }
+            UNROLL for (int b = 0; b < 8; b++) { const u32 w[4] = {v[b].x, v[b].y, v[b].z, v[b].w}; UNROLL for (int j = 0; j < 4; j++) { const float f = BF ? bf(w[j] & 0xFFFF) : __low2float(*(const half2*)&w[j]), g = BF ? __uint_as_float(w[j] & 0xFFFF0000u) : __high2float(*(const half2*)&w[j]); const int k = (b & 3) * 8 + 2 * j; a[k][0] = MAD(f, x[h + (b >> 2)], a[k][0]); a[k + 1][0] = MAD(g, x[h + (b >> 2)], a[k + 1][0]); } }
         }
         bfly<32, 32, 1>(a); sm[row32()] = a[0][0];
     }
@@ -74,7 +80,7 @@ template<int M, int NW, class X> DEV void rotate(X x, const Mat& q, const float*
         __syncthreads();
         if (on) {
             UNROLL for (int c = 0; c < 8; c++) UNROLL for (int t = 0; t < MC; t++) v[c][t] = 0;
-            UNROLL for (int s = 0; s < NW; s++) { const float k = q.mix[s * NW + cw]; UNROLL for (int c = 0; c < 8; c++) UNROLL for (int t = 0; t < MC; t++) v[c][t] += k * Z[(s * 256 + l * 8 + c) * MC + t]; }
+            UNROLL for (int s = 0; s < NW; s++) { const float k = q.mix[s * NW + cw]; UNROLL for (int c = 0; c < 8; c++) UNROLL for (int t = 0; t < MC; t++) v[c][t] = MAD(k, Z[(s * 256 + l * 8 + c) * MC + t], v[c][t]); }
             UNROLL for (int t = 0; t < MC; t++) { const float k = mul[t0 + t] * (1.f / 16.f); UNROLL for (int c = 0; c < 8; c++) o[c][t0 + t] = v[c][t] * k; }
         }
         __syncthreads();
@@ -105,7 +111,7 @@ template<int B, int GS, int M, bool PAIR> DEV void unit(const u32* w, const half
     float sc[16 / K]; UNROLL for (int k = 0; k < 16 / K; k++) sc[k] = __half2float(s[(l / G) * 16 + k / (RB / K) * RB + first_row<RB, G>(l) + k % (RB / K)]);
     UNROLL for (int r0 = 0; r0 < 16; r0 += RB) {
         float a[RB][M];
-        UNROLL for (int r = 0; r < RB; r++) UNROLL for (int c = 0; c < 4; c++) { const float2 v = levels<B, PAIR>(w, (r0 + r) * 4 + c, T, l4, l8); UNROLL for (int t = 0; t < M; t++) { const float f = v.x * x[2 * c][t] + (c ? a[r][t] : 0.f); a[r][t] = v.y * x[2 * c + 1][t] + f; } }
+        UNROLL for (int r = 0; r < RB; r++) UNROLL for (int c = 0; c < 4; c++) { const float2 v = levels<B, PAIR>(w, (r0 + r) * 4 + c, T, l4, l8); UNROLL for (int t = 0; t < M; t++) { const float f = MAD(v.x, x[2 * c][t], c ? a[r][t] : 0.f); a[r][t] = MAD(v.y, x[2 * c + 1][t], f); } }
         bfly<RB, G, M>(a);
         UNROLL for (int k = 0; k < RB / K; k++) { const int row = r0 + first_row<RB, G>(l) + k; UNROLL for (int t = 0; t < M; t++) { float v = a[k][t] * sc[r0 / K + k]; UNROLL for (int f = G; f < 32; f <<= 1) v += __shfl_xor_sync(~0u, v, f); if (l < K) out[row * rs + t * ts] = add ? out[row * rs + t * ts] + v : v; } }
     }
@@ -147,10 +153,42 @@ DEV void softmax(float* v, int n) { float m = v[0], z = 0; for (int k = 1; k < n
 DEV void coefs(const Glue& g, int s, const float* Q, float* co) {
     const int ns = g.nsrc; float w[5], r[5]; for (int k = 0; k < ns; k++) { r[k] = rsqrtf(Q[gram(k, k)] / C + EPS); w[k] = Q[k] * r[k] / 48.f; }
     if (g.aq[s]) { softmax(w, ns); for (int k = 0; k < ns; k++) w[k] *= r[k]; } else w[0] = 1.f;
-    float n = 0; for (int k = 0; k < ns; k++) for (int l = k; l < ns; l++) n += (k == l ? 1.f : 2.f) * w[k] * w[l] * Q[gram(k, l)];
+    float n = 0; for (int k = 0; k < ns; k++) for (int l = k; l < ns; l++) n = MAD((k == l ? 1.f : 2.f) * w[k] * w[l], Q[gram(k, l)], n);
     for (int k = 0; k < 5; k++) co[k] = k < ns ? w[k] : 0.f; co[5] = co[6] = 0.f; co[7] = n / C; co[8] = rsqrtf(n / C + EPS);
     if (g.nmsg) { const float a = rsqrtf(Q[22] / C + EPS), b = rsqrtf(Q[24] / C + EPS); float v[2] = {Q[20] * a / 48.f, Q[21] * b / 48.f}; softmax(v, 2); co[5] = v[0] *= a; co[6] = v[1] *= b; co[9] = rsqrtf(fmaf(v[1] * v[1], Q[24], fmaf(2 * v[0] * v[1], Q[23], v[0] * v[0] * Q[22])) / C + EPS); }
 }
+#if PREFILL                                                                    // the attention residual in parts, for prompt kernels. Step kernels keep the text of released-4, and so its bits (tests/test_same_steps.py), until all are converted
+// z = the 8 channels of a thread (0..287) of all sources of token i: block states 0-4, messages 5-6, zeros where there is none
+// fresh: the newest source is tr + convolution of raw8(token, v), stream 0 also stores it in tout (and raw in the ring, with rings)
+template<class U> DEV void sources(const Glue& g, int i, int s, const Tok& k, U raw8, bool fresh, bool rings, float (&z)[7][8]) {
+    const int ns = g.nsrc, nm = g.nmsg; const size_t at = (size_t)i * C; float h[8]; UNROLL for (int c = 0; c < 8; c++) h[c] = 0;
+        if (fresh) {
+            float u[4][8], w[4][8]; UNROLL for (int lag = 0; lag < 4; lag++) get8(g.tw + lag * C, w[lag]); raw8(i, u[0]); UNROLL for (int lag = 1; lag < 4; lag++) past8(raw8, g.tring, k, i, lag, u[lag]); if (g.tr) get8(g.tr + at, h);
+            UNROLL for (int c = 0; c < 8; c++) { float v = (w[0][c] + 1.f) * u[0][c]; UNROLL for (int lag = 1; lag < 4; lag++) v = MAD(w[lag][c], u[lag][c], v); h[c] = MAD(v, 0.4472135954999579f, h[c]); }
+            if (s == 0) { put8(g.tout + at, h); if (rings && k.live) put8(g.tring + ((size_t)k.slot * RING + k.pos % RING) * C, u[0]); }
+        }
+        UNROLL for (int q = 0; q < 7; q++) { const float* p = q < 5 ? (q < ns ? g.src[q] : nullptr) : (q - 5 < nm ? g.msg[q - 5] : nullptr); if (p && !(p == g.tout && fresh)) get8(p + at, z[q]); else UNROLL for (int c = 0; c < 8; c++) z[q][c] = p ? h[c] : 0.f; }
+}
+// their dots with the queries of stream s -> a[0..4], a[20..21], and with each other -> the other places, see gram()
+DEV void dots(const Glue& g, int s, const float (&z)[7][8], float (&a)[32][1]) {
+    float aq[8], mq[8]; UNROLL for (int c = 0; c < 8; c++) aq[c] = mq[c] = 0.f; if (g.aq[s]) get8(g.aq[s], aq); if (g.nmsg) get8(g.mq[s], mq); UNROLL for (int q = 0; q < 32; q++) a[q][0] = 0;
+    UNROLL for (int c = 0; c < 8; c++) {
+        UNROLL for (int p = 0; p < 5; p++) { a[p][0] = MAD(aq[c], z[p][c], a[p][0]); UNROLL for (int q = p; q < 5; q++) a[gram(p, q)][0] = MAD(z[p][c], z[q][c], a[gram(p, q)][0]); }
+        a[20][0] = MAD(mq[c], z[5][c], a[20][0]); a[21][0] = MAD(mq[c], z[6][c], a[21][0]); a[22][0] = MAD(z[5][c], z[5][c], a[22][0]); a[23][0] = MAD(z[5][c], z[6][c], a[23][0]); a[24][0] = MAD(z[6][c], z[6][c], a[24][0]);
+    }
+}
+// y = mix of the raw block states, ms = mix of the raw messages
+DEV void mix(const float (&z)[7][8], const float* co, float (&y)[8], float (&ms)[8]) {
+    UNROLL for (int c = 0; c < 8; c++) { y[c] = 0; UNROLL for (int q = 0; q < 5; q++) y[c] = MAD(co[q], z[q][c], y[c]); ms[c] = fmaf(co[6], z[6][c], co[5] * z[5][c]); }   // fmaf: the compiler must not choose which product is rounded, or the widths would differ in the last bit
+}
+// Attention residual of token i, stream s, in one block: threads 0..287 have 8 channels each, more threads only wait. co = shared [16], see coefs(). sm: 64 + 512 floats of scratch. fresh, rings: see sources()
+template<class U> DEV void mix_sources(const Glue& g, int i, int s, const Tok& k, U raw8, bool fresh, bool rings, float* sm, float* co, float (&y)[8], float (&ms)[8]) {
+    const int T = threadIdx.x; const bool on = T < C / 8; float z[7][8]; float *Q = sm, *R = sm + 64;
+    if (on) { float a[32][1]; sources(g, i, s, k, raw8, fresh, rings, z); dots(g, s, z, a); bfly<32, 32, 1>(a); R[row32()] = a[0][0]; }
+    __syncthreads(); if (T < 32) { float t = 0; UNROLL for (int q = 0; q < 9; q++) t += R[q * 32 + T]; Q[T] = t; } __syncthreads(); if (T == 0) coefs(g, s, Q, co); __syncthreads();
+    if (on) mix(z, co, y, ms);
+}
+#else
 // Attention residual of token i, stream s, in one block: threads 0..287 have 8 channels each, more threads only wait. y = mix of the raw block states, ms = mix of the raw messages, co = shared [16], see coefs(). sm: 64 + 512 floats of scratch.
 // fresh: the newest source is tr + convolution of raw8(token, v), stream 0 also stores it in tout (and raw in the ring, with rings)
 template<class U> DEV void mix_sources(const Glue& g, int i, int s, const Tok& k, U raw8, bool fresh, bool rings, float* sm, float* co, float (&y)[8], float (&ms)[8]) {
@@ -173,6 +211,7 @@ template<class U> DEV void mix_sources(const Glue& g, int i, int s, const Tok& k
     __syncthreads(); if (T < 32) { float t = 0; UNROLL for (int q = 0; q < 9; q++) t += R[q * 32 + T]; Q[T] = t; } __syncthreads(); if (T == 0) coefs(g, s, Q, co); __syncthreads();
     if (on) UNROLL for (int c = 0; c < 8; c++) { y[c] = 0; UNROLL for (int q = 0; q < 5; q++) y[c] += co[q] * z[q][c]; ms[c] = fmaf(co[6], z[6][c], co[5] * z[5][c]); }   // fmaf: the compiler must not choose which product is rounded, or the widths would differ in the last bit
 }
+#endif
 // y x f x weight of the norm = normalised input; side products (sinks / taps) -> so[32] if the stream has them. sm: 288 floats of scratch
 DEV void finish_stream(const Glue& g, int s, float f, float* sm, float (&y)[8], float* so) { if (threadIdx.x < C / 8) { float w[8]; get8(g.ln[s], w); UNROLL for (int c = 0; c < 8; c++) y[c] *= f * w[c]; } if (g.side[s] && so) side32<9, true>(g.side[s], y, sm, so); }
 // Message gates of a whole step as tasks of one warp, dealt out over all blocks; the weights are decoded once for N tokens. down: D x Y and D x MS (32 rows x 256 inputs a task) -> PD. A grid_sync. up: F and G for 32 channels -> gated mix in Y, squares in P1
@@ -196,7 +235,7 @@ template<int N, class A> DEV void gate_down(const Glue& g, const Parts& p, int m
                 float a[N]; UNROLL for (int t = 0; t < N; t++) a[t] = 0;
                 UNROLL for (int j = 0; j < 16; j++) {
                     const uint4& u = v[q * 4 + (j >> 2)]; const u32 e = (j & 3) == 0 ? u.x : (j & 3) == 1 ? u.y : (j & 3) == 2 ? u.z : u.w; const float f[4] = {q8(e, 0), q8(e, 1), q8(e, 2), q8(e, 3)};
-                    UNROLL for (int t = 0; t < N; t++) { const float4 x = STAGE ? I[t * 64 + q * 16 + j] : X[(size_t)(t0 + t) * 3 * (C / 4) + q * 16 + j]; a[t] = f[0] * x.x + a[t]; a[t] = f[1] * x.y + a[t]; a[t] = f[2] * x.z + a[t]; a[t] = f[3] * x.w + a[t]; }
+                    UNROLL for (int t = 0; t < N; t++) { const float4 x = STAGE ? I[t * 64 + q * 16 + j] : X[(size_t)(t0 + t) * 3 * (C / 4) + q * 16 + j]; a[t] = MAD(f[0], x.x, a[t]); a[t] = MAD(f[1], x.y, a[t]); a[t] = MAD(f[2], x.z, a[t]); a[t] = MAD(f[3], x.w, a[t]); }
                 }
                 UNROLL for (int t = 0; t < N; t++) r[t] = a[t] * sd[q] + r[t];
             }
@@ -205,6 +244,33 @@ template<int N, class A> DEV void gate_down(const Glue& g, const Parts& p, int m
         }
     }
 }
+#if PREFILL                                                                    // the same for the second gate stage
+// one task of gate_up: F and G for 32 channels (w) and N tokens; cv = the 64 inputs of F and G, two a lane, handed round by shuffles
+template<int N> DEV void gate_rows(const Glue& g, const Parts& p, int m, int s, int w, int t0, const uint4 (&F)[4], const uint4 (&H)[4], const float (&cv)[2][N]) {
+    const int l = lane(), ch = w * 32 + l; const float fs = __half2float(g.Fs[s][ch]), gs = __half2float(g.Gs[s][ch]); float f[N], q[N]; UNROLL for (int t = 0; t < N; t++) f[t] = q[t] = 0;
+    UNROLL for (int b = 0; b < 4; b++) {
+        const u32 fw[4] = {F[b].x, F[b].y, F[b].z, F[b].w}, gw[4] = {H[b].x, H[b].y, H[b].z, H[b].w};
+        UNROLL for (int j = 0; j < 16; j++) { const float u = q8(fw[j >> 2], j & 3), v = q8(gw[j >> 2], j & 3); UNROLL for (int t = 0; t < N; t++) { const float x = __shfl_sync(~0u, cv[b >> 1][t], (b & 1) * 16 + j); f[t] = MAD(u, x, f[t]); q[t] = MAD(v, x, q[t]); } }
+    }
+    UNROLL for (int t = 0; t < N; t++) if (t0 + t < m) {
+        const int at = (t0 + t) * 3 + s; float* Y = p.Y + (size_t)at * C + ch; const float y = fmaf(tanhf(q[t] * gs), p.MS[(size_t)at * C + ch], *Y * (1.f - tanhf(f[t] * fs))); *Y = y;
+        float n = y * y; UNROLL for (int e = 1; e < 32; e <<= 1) n += __shfl_xor_sync(~0u, n, e); if (l == 0) p.P1[at * 72 + w] = n;
+    }
+}
+// two of the 64 inputs of F and G for token `at` = token x 3 + stream: the 9 partial sums of both D products, times the norm factors
+DEV void gate_inputs(const Parts& p, int at, float (&v)[2]) {
+    const float a = p.co[at * 16 + 8], b = p.co[at * 16 + 9]; UNROLL for (int e = 0; e < 2; e++) { const float* P = p.PD + at * 18 * 64 + e * 32 + lane(); float x = 0, y = 0; UNROLL for (int c = 0; c < 9; c++) { x += P[c * 64]; y += P[(c + 9) * 64]; } v[e] = fmaf(y, b, x * a); }
+}
+template<int N, class A> DEV void gate_up(const Glue& g, const Parts& p, int m, int passes, A wait) {
+    const int l = lane(), step = deal_step(0, false), me = rank(0, false), one = g.S * 72, all = one * passes; uint4 F[4], H[4];
+    auto load = [&](int q) { if (q < all) { const int k = q % one, at = k % 72 * 128 + l; UNROLL for (int b = 0; b < 4; b++) { F[b] = g.F[k / 72][at + b * 32]; H[b] = g.G[k / 72][at + b * 32]; } } };
+    load(me); wait();
+    for (int q = me; q < all; q += step, load(q)) {
+        const int k = q % one, t0 = q / one * N, s = k / 72;
+        if (t0 < m) { float cv[2][N]; UNROLL for (int t = 0; t < N; t++) { float v[2]; gate_inputs(p, (t0 + t) * 3 + s, v); cv[0][t] = v[0]; cv[1][t] = v[1]; } gate_rows<N>(g, p, m, s, k % 72, t0, F, H, cv); }
+    }
+}
+#else
 template<int N, class A> DEV void gate_up(const Glue& g, const Parts& p, int m, int passes, A wait) {
     const int l = lane(), step = deal_step(0, false), me = rank(0, false), one = g.S * 72, all = one * passes; uint4 F[4], H[4];
     auto load = [&](int q) { if (q < all) { const int k = q % one, at = k % 72 * 128 + l; UNROLL for (int b = 0; b < 4; b++) { F[b] = g.F[k / 72][at + b * 32]; H[b] = g.G[k / 72][at + b * 32]; } } };
@@ -225,10 +291,15 @@ template<int N, class A> DEV void gate_up(const Glue& g, const Parts& p, int m, 
         }
     }
 }
+#endif
 DEV float gate_norm(const Parts& p, int at) { float n = 0; const float4* v = (const float4*)(p.P1 + at * 72); UNROLL for (int w = 0; w < 18; w++) { const float4 q = v[w]; n += q.x; n += q.y; n += q.z; n += q.w; } return rsqrtf(n / C + EPS); }
 // ---- choosing tokens ----
 DEV float gumbel(uint2 seed, u32 id) {                                        // noise that depends only on (seed, token): argmax(logit / T + noise) is a draw from softmax(logit / T)
     u32 a = id * 0x9E3779B1u ^ seed.x, b = seed.y + 0x7F4A7C15u; UNROLL for (int r = 0; r < 4; r++) { a += b; a ^= a >> 16; a *= 0x85EBCA6Bu; a ^= a >> 13; a *= 0xC2B2AE35u; a ^= a >> 16; b = b * 0x9E3779B1u + 0x1B873593u; }
+#ifdef CARD_DRAW                                                             // head of a server with --card-draw. Without it the released noise and, byte for byte, the released kernels
+    return -logf(-log1pf(-fminf(((float)a + .5f) * (1.f / 4294967296.f), 0x1.fffffep-1f)));          // 32 bits, not 23: tokens down to a probability of 1e-10 can be drawn. The limit: the 128 highest a would round up to 1, noise minus infinity. The same in Python: scheduler.noise
+#else
     const float u = ((a >> 9) + .5f) * (1.f / 8388608.f); return -logf(-logf(u));
+#endif
 }
 DEV u64 rank_key(float v, u32 id) { const u32 f = __float_as_uint(v); return ((u64)(f & 0x80000000u ? ~f : f | 0x80000000u) << 32) | (0xFFFFFFFFu - id); }   // larger logit first, then the smaller id

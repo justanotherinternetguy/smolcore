@@ -4,6 +4,19 @@ my own CUDA inference engine for [smoltrino](https://huggingface.co/interwebguy/
 
 inspired by neutrino-2's release i decided to compress neutrino even further and optimize my own inference engine. full writeup: [internetguy.dev/smoltrino.html](https://internetguy.dev/smoltrino.html)
 
+## new in 0.5.0
+
+| smoltrino, one chat, RTX 5070 | 0.4.0 | 0.5.0 | |
+|---|---|---|---|
+| reading 499 tokens | 0.26 s | **0.17 s** | 34 % less time |
+| reading 2,019 tokens | 0.98 s | **0.63 s** | 36 % less time |
+| reading 7,949 tokens | 3.77 s | **2.36 s** | 37 % less time |
+| writing at temperature .6 | 109.1 tokens/s | **136.8 tokens/s** | 25 % faster |
+| writing at temperature 0 | 135.5 tokens/s | **138.5 tokens/s** | 2 % faster |
+
+measured through the server with top_p 1, both versions in turn, two starts each. the model file is the same, so there is nothing new to download.
+update with `pip install -U git+https://github.com/justanotherinternetguy/smolcore`. everything that changed is in the [changelog](CHANGELOG.md).
+
 ## highlights
 
 - **less memory:** with one chat, smolcore peaks at 6.8 GB where Fermion's engine takes 11.1 GB (Neutrino-2, RTX 5070). smoltrino peaks at 4.72 GB.
@@ -14,7 +27,9 @@ inspired by neutrino-2's release i decided to compress neutrino even further and
 - **even work:** the RTX 5070 has 46 blocks of cores. before, one of the small steps only used 1 block while the other 45 sat idle. now i cut the big matrix multiplications into tasks of 16 rows x 256 columns and deal them out evenly across all 46.
 - **reordered weights:** GPU threads run in groups of 32. if all 32 read neighboring data, it takes about 1 turn, but if the data is scattered it can take up to 32. so i store the exact same bits in the order the threads read them. i also implement a CUDA graph.
 
-| on the same RTX 5070, both running Neutrino-2 | smolcore | Fermion 0.3.40 |
+this race was run with smolcore 0.4.0 and i haven't repeated it with 0.5.0:
+
+| on the same RTX 5070, both running Neutrino-2 | smolcore 0.4.0 | Fermion 0.3.40 |
 |---|---|---|
 | writing, one chat | **139.8 tokens/s** | 136.2 tokens/s |
 | writing, one chat with helper head | **217.5 tokens/s** | 207.8 tokens/s |
@@ -49,9 +64,9 @@ hf download FermionResearch/Neutrino-2-Draft neutrino-2-draft-server.weights --l
 smolcore --model smoltrino/smoltrino.ncut3 --parallel 1 --drafter draft/neutrino-2-draft-server.weights
 ```
 
-use `--parallel 8` for several chats at once (i would avoid 2 and 3, an earlier version had a memory bug there and the fix is less tested), `--ctx` for a longer context and `smolcore --help` for the rest.
+use `--parallel 8` for several chats at once, `--ctx` for a longer context, `--kv precise` to fit long chats into less memory and `smolcore --help` for the rest.
 
-good to know: reading long prompts is still more than twice as slow as Fermion's engine. the speeds above are from the version right before this one, which has the same kernels.
+good to know: above temperature 0, the same seed gives another text than in 0.4.0.
 
 ## license
 

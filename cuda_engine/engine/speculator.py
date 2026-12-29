@@ -176,12 +176,12 @@ class Spec(Speculator):
     """api.Speculator. make() builds one guesser per chat. budget: value for Engine.step(budget=) whenever something is guessed (0 = exact)"""
     window = 1024               # states of the prompt that are worth passing to open()
     needs_top = 1               # the best token of every row, also after a wrong guess (recycling). More candidates only help guess trees, which Engine.step does not have
-    def __init__(s, make, cost=None, budget=0, needs_hidden=False): s.make, s.cost, s.budget, s.needs_hidden = make, cost or StepCost(), budget, needs_hidden; s.c = {}; s.w = {}; s.chats = 1; s.asked = 0; s.stat = dict(steps=0, tokens=0, guessed=0, right=0, cut=0)       # cut: guesses dropped because the grammar forbids them
+    def __init__(s, make, cost=None, budget=0, needs_hidden=False): s.make, s.cost, s.budget, s.needs_hidden = make, cost or StepCost(), budget, needs_hidden; s.c = {}; s.w = {}; s.r = {}; s.chats = 1; s.asked = 0; s.stat = dict(steps=0, tokens=0, guessed=0, right=0, cut=0)       # cut: guesses dropped because the grammar forbids them
     def open(s, key, tokens, hidden=None, read=None):
         """hidden [n, 4, 2304]: states of the last n of the first `read` tokens (None: of all tokens). The helper wants up to 1,024 of them"""
         g = s.c[key] = s.make(); s.w[key] = [Width(s.cost), None, len(tokens)]; g.begin(list(tokens), hidden, None if hidden is None else (len(tokens) if read is None else read) - len(hidden))      # entered first: if begin fails, close() gives the place back
     def close(s, key):
-        g = s.c.pop(key, None); s.w.pop(key, None)
+        g = s.c.pop(key, None); s.w.pop(key, None); s.r.pop(key, None)
         if hasattr(g, "close"): g.close()
     def width(s, chats): s.chats = max(1, chats); return max(0, WIDTH // s.chats - 1)
     def propose(s, key, k, guide=None):
@@ -190,6 +190,35 @@ class Spec(Speculator):
         t, p, kind = g.propose(k, W, s.chats, s.budget, guide)
         if guide is not None and len(t): n = guide.valid(t); s.stat["cut"] += len(t) - n; t, p = t[:n], p[:n]
         s.asked = len(t); s.w[key][1] = (t, p, kind); n = W.best([W.real(kind, x) for x in p], s.chats, s.cost.draft if kind == "helper" else (0., 0.), s.budget, len(p) if kind == "helper" else 0)[0]; return list(t[:n])
+    # ---- one plan for all chats of a step (the scheduler decides: Scheduler._together): start for every chat; then line / more as often as wanted; at the end take for EVERY chat, also with 0. In place of propose
+    def start(s, key, k, guide=None):
+        """at most k guesses for this chat. Where text is being copied the tree's guesses are there at once and cost nothing, else the helper stands ready and nothing is made yet"""
+        g, W = s.c[key], s.w[key][0]; k = min(k, WIDTH - 1); r = s.r[key] = dict(k=max(0, k), t=[], p=[], kind="helper", more=None); s.w[key][1] = None
+        if k <= 0: return
+        tree, helper = (g.a, g.b) if isinstance(g, Both) else (g, None) if isinstance(g, SuffixGuesser) else (None, g); t, p, kind = tree.propose(k) if tree else ([], [], "")
+        if t and helper:
+            ra = W.best([W.real(kind, x) for x in p], s.chats)[1]; rb = W.best(W.expect("helper", k), s.chats, s.cost.draft)[1]
+            if tree.match < g.least or ra <= rb: t = []                                      # as in Both: short phrases promise too much
+        if t: n = guide.valid(t) if guide is not None else len(t); s.stat["cut"] += len(t) - n; r.update(t=list(t[:n]), p=list(p[:n]), kind=kind, k=n)
+        elif helper: r["more"] = helper.m.guesses(k, guide)
+        else: r["k"] = 0
+    def line(s, key):
+        """-> (chance of each guess if the ones before were right, how many of them are made already, ms for the first and for every further one that is not made)"""
+        r, W = s.r[key], s.w[key][0]; n = len(r["t"]); f, d = s.cost.draft if r["more"] else (0., 0.); return [W.real(r["kind"], x) for x in r["p"]] + (W.expect("helper", r["k"])[n:] if r["more"] else []), n, (f + d, d)
+    def more(s, key):
+        """makes one more guess -> True; False: there is none (then line() ends with the made ones)"""
+        r = s.r[key]; x = next(r["more"], None) if r["more"] and len(r["t"]) < r["k"] else None
+        if x is None: r["more"] = None; return False
+        r["t"].append(x[0]); r["p"].append(x[1]); return True
+    def take(s, key, n):
+        """-> the first n made guesses, for the step. The others teach too, once the text is known (accept)"""
+        r = s.r.pop(key); s.asked = len(r["t"]); s.w[key][1] = (r["t"], r["p"], r["kind"]) if r["t"] else None; r["more"] = None; return r["t"][:n]
+    one_pass = False            # can once() be called? Only with a helper that guesses one after the other
+    def once(s, keys):
+        """exactly one guess of the helper for each of these chats (at most 8, without a grammar), all in one pass (draft_gpu.py guess_all) -> [[token] or [] where it has none]. In place of propose, for the step that follows"""
+        m = [getattr(s.c[k], "b", s.c[k]).m for k in keys]; got = m[0].h.guess_all(m); s.asked = 1
+        for k, x in zip(keys, got): s.w[k][1] = ([x[0]], [x[1]], "helper") if x else None
+        return [[x[0]] if x else [] for x in got]
     def accept(s, key, tokens, guessed, right, hidden=None, top=None, all_fed=None):
         W, last, told = s.w[key]; at = told - (len(all_fed) - guessed) if all_fed else None; s.w[key][2] += len(tokens)          # the first token of the step may be older than the newest one (tokens added by the grammar)
         if last and len(last[0]):                                                              # also learns from guesses that were not sent to the model: the text now shows whether they were right
@@ -209,7 +238,7 @@ def load_speculator(engine, mode="exact", path=None, budget=24, docs=(), cost=No
     if not path: return Spec(lambda: SuffixGuesser(engine.vocab, docs), cost, b)
     from . import draft_gpu; D = draft_gpu.load(path, raw=getattr(engine, "raw", None)); cost.draft = D.measure()
     if warm: D.warm(warm)
-    return Spec(lambda: Both(SuffixGuesser(engine.vocab, docs), DraftGuesser(D.chat())), cost, b, needs_hidden=True)
+    s = Spec(lambda: Both(SuffixGuesser(engine.vocab, docs), DraftGuesser(D.chat())), cost, b, needs_hidden=True); s.helper = D; s.one_pass = D.mode == "ar"; return s
 
 
 # ---------------------------------------------------------------- exact checking

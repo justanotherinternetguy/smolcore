@@ -1,5 +1,5 @@
 # Checklist: every item of cuda_engine_plan.md
-NCore is not a strict two-team clean room: no code of Fermion's that we know of is in the engine, but its authors could read earlier notes about their package, some names and behaviour came from their Python files, and one file of tables was made by calling their engine (all listed in PROVENANCE.md).
+smolcore (until 26 Dec 2026: NCore) is not a strict two-team clean room: no code of Fermion's that we know of is in the engine, but its authors could read earlier notes about their package, some names and behaviour came from their Python files, and one file of tables was made by calling their engine (all listed in PROVENANCE.md).
 Status words: **done and tested** (a named test passed and its output was read) | **done, not tested** | **partly** | **not done** | **replaced** (with the reason). `python -m cuda_engine.tests.run_all --table` compares this column with the last test results.
 Baselines for one chat are Fermion's 0.3.36 at 109 tokens/s plain and 131 with its helper (results/guess36.jsonl). The plan's 94 is their older engine.
 
@@ -16,7 +16,7 @@ All speeds below: one RTX 5070, 16-bit history on both sides, against Fermion 0.
 | 8 chats, no guessing (released-2) | 292.2 tokens/s | 317.3 | x.93 [.92, 1.02], no side ahead in all 3 runs |
 | 8 chats, ours with helper, theirs at its fastest | 278.7 tokens/s | 317.3 | x.88 [.85, .98], **Fermion faster in all 3 runs** |
 | First word after 8,192 / 130,000 tokens (released-1) | 4.17 / 95.6 s | 2.52 / 56.7 s | **Fermion sooner in all 3 runs** |
-| Memory at the peak, one short chat / 130,000 tokens (released-1) | 5,496 / 9,496 MiB | 10,464 / 11,612 | x1.90 / x1.22 less |
+| Memory at the peak, one short chat / 130,000 tokens (released-1) | 5,496 / 9,496 MiB | 10,464 / 11,612 | x1.90 / x1.22. Memory taken with the whole card free, not what it needs; Fermion runs in less when less is free (seen with 0.3.40) |
 
 released-1 missed one of our own release conditions: it reads prompts 11.1 % slower than an earlier test version, 10 % was allowed. The lead released it all the same (RELEASE_RULE.md, 07:26). released-2 and released-3 have the same kernels, so the condition is still missed there; they were not measured against it again.
 
@@ -38,7 +38,7 @@ released-1 missed one of our own release conditions: it reads prompts 11.1 % slo
 |---|---|---|---|---|---|
 | Repository layout of the plan | same names, except: no bindings.cpp (NVRTC + ctypes), tests/ and docs/ added | cuda_engine/ | - | partly | - |
 | `bindings.cpp` (pybind11) | **replaced**: no host CUDA compiler here; kernels are compiled with NVRTC and launched through cuda-bindings | nv.py | `test_nv` | not done | - |
-| `setup.py` for SM80/89/90/120 | NVRTC build of every kernel for four families, host library with zig | setup.py | `setup` | done and tested | 220 builds of all kernels present on 26 Dec 00:52 UTC, 0 failed. For cards we do not have this only shows that they compile |
+| `setup.py` for SM80/89/90/120 | NVRTC build of every kernel FILE for four families, host library with zig. It does not prepare every build the engine loads | setup.py | `setup`, `test_setup` | partly | 220 builds on 26 Dec 00:52 UTC, 0 failed; for cards we do not have this only shows that they compile. Corrected 27 Dec: in released-4 only 2 of 36 builds in core's list of loads are prepared (AUDIT_FIXES.md, S-setup); the rest is compiled at the first start. Costs time, not results |
 | `bitstream.cuh`, r = 4..8, uint4 loads | 16-bit loads into registers | csrc/bitstream.cuh | `test_moe` | not done | - |
 | `trellis_hyb.cuh`, 512 KB table pinned in L2 | **replaced**: the table is computed from 4 KB, so nothing needs pinning | csrc/trellis_hyb.cuh, engine/codebook.py | `test_moe` | not done | - |
 | `cudaAccessPolicyWindow`, `__ldg` | **replaced**: see above | - | - | not done | - |
@@ -70,10 +70,10 @@ released-1 missed one of our own release conditions: it reads prompts 11.1 % slo
 | Gate: HYB + 4-bit + graph at least 160-200 tokens/s | | audit.py --timing ncore | - | not done | MISSED: 139.9 tokens/s (released-1, one chat; Fermion 0.3.36: 109.8) |
 | Gate: with hot experts or 3INST 210-270 tokens/s |  | bench_phase1.py | `bench_phase1` | not done | will not be reached this way: hot experts are slower than the packed form, and a 3INST conversion loses too much |
 | Gate: a step of 8 tokens < 2.0x a step of 1 | | bench_phase1.py | `bench_phase1` | not done | - |
-| Gate: 1.5 GB less memory than Fermion (1 x 32k) | | bench_vs_fermion.py | - | met (race) | at the peak of the race's short chats 5,496 against 10,464 MiB (released-1, Fermion 0.3.36, 16-bit history on both sides). Ours takes room for the history only when it is filled: after 130,000 tokens 9,496 against 11,612 |
+| Gate: 1.5 GB less memory than Fermion (1 x 32k) | | bench_vs_fermion.py | - | met for memory taken, need not compared | taken with the whole card free, not what it needs; Fermion runs in less when less is free (seen with 0.3.40, reports/evidence/memory_131k.txt in main). At the peak of the race's short chats 5,496 against 10,464 MiB (released-1, Fermion 0.3.36, 16-bit history on both sides). Ours takes room for the history only when it is filled: after 130,000 tokens 9,496 against 11,612 |
 
 ## Phase 2: history (KV)
-**Not in released-1 and released-2: the compressed levels precise and compact. Their server takes only `--kv auto` and `--kv fp16`, both 16 bit. Everything below about fewer bits was measured in kv's work folders.**
+**The levels compact and balanced are in no release: they missed the quality limit. The level precise (4 bits for old tokens, 8-bit rings, the last 32 tokens exact) is an option, `--kv precise`, off by default, accepted for the release after released-6; released-1 to released-6 take only `--kv auto` and `--kv fp16`, both 16 bit. What was measured for it, and in which state, stands in docs/KV_PRECISE.md. Rows below about fewer bits that name no state were measured in kv's work folders with an older form of it.**
 
 | Plan item | What we do | File | Test | Status | Measured against target |
 |---|---|---|---|---|---|
@@ -119,7 +119,7 @@ released-1 missed one of our own release conditions: it reads prompts 11.1 % slo
 | Grammar mask inside the drafter | | engine/speculator.py | `test_serve`, `test_spec` | not done | - |
 | `/v1/chat/completions` + `/v1/models`, streaming, :8000 |  | engine/server.py | `test_serve` | done and tested | fake engine |
 | Repetition penalty: `repetition_penalty` (1 to 2, 1 = off), `repetition_window` (last tokens that count, 256; 0 = whole text), `repetition_scope` (`all` or `answer`); server: `--rep-penalty`, `--rep-window` | not in the plan, ordered on 26 Dec. A word of the window is punished once, however often it occurs; prompt, thinking and control tokens count. Whether the maker's server counts the prompt inside its window is unknown | engine/brake.py, csrc/brake.cu | `test_serve`, `test_brake`, `test_brake_long` | done and tested | on the engine of released-2-race2: 8 chats of about 600 tokens, 4,749 of 4,749 rows of logits as by a slow version on the processor. One chat with guesses, by the clock, temperature .6: 149.8 -> 142.5 tokens/s at 1.05 (x.952, 95 % .907 to .996, 9 answers of 160 tokens), as fewer guesses are right; 8 chats without guesses 19.82 and 19.77 ms a step (about 20 steps each). A helper that guesses with the same penalty (branch rep-guess) brought nothing: x.997, .976 to 1.019. An earlier 239.3 -> 218.9 left out the time of the helper. On this branch only the processor tests have run |
-| `python -m cuda_engine.serve` with --model --kv --spec --hot-experts |  | serve.py | `test_serve` | partly | starts, answers, stops with the fake engine; the real engine answers through it with --kv fp16. Compressed levels are not in this release: --kv takes only auto and fp16. --hot-experts reaches formats.choose_hot, which picks nothing on this card; the server refuses it, as unpacked experts were measured to be slower |
+| `python -m cuda_engine.serve` with --model --kv --spec --hot-experts |  | serve.py | `test_serve` | partly | starts, answers, stops with the fake engine; the real engine answers through it with --kv fp16. --kv takes auto, fp16 (the same, 16 bit) and precise; with precise the server answered over HTTP on r6c1 plus precise (logs/kv-prec-x4.log, REAL-TEST-OK, original model). The other compressed levels are not offered. --hot-experts reaches formats.choose_hot, which picks nothing on this card; the server refuses it, as unpacked experts were measured to be slower |
 | Effort levels, thinking limit, loop detection |  | engine/chat.py, engine/scheduler.py | `test_serve` | done and tested | fake engine |
 | Works with `collider` unchanged | dropped on 26 Dec: the page and field names that client expects had been read from the installed package and were removed. The server is OpenAI-compatible with names of its own; whether the client works with it was not tried | engine/server.py | - | not done | - |
 | "Powered by Neutrino, Fermion Research" shown |  | engine/server.py | `test_serve` | done and tested | page footer and /v1/models |

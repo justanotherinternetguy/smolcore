@@ -5,10 +5,10 @@ from cuda_engine import nv
 from cuda_engine.engine import kv_cache as K
 dev = "cuda"; ok = True
 def say(name, got, lim):
-    global ok; good = got <= lim; ok &= good; print(f"{'ok  ' if good else 'FAIL'} {name}: {got:.2e} (limit {lim:.0e})", flush=True)
-def plain(q, k, v, rel, sink, bank, p0, slide, near=K.NEAR, low=0):
-    """reference in fp64: q [m,24,128] at positions p0.., k, v [n,8,128] = everything from position 0, in fp16; what fp16 loses is added for tokens nearer than `near` to the query and not before `low`; bank [16,1024]"""
-    o = []; n = len(k); P = torch.arange(n, device=q.device); three = lambda t: t.double().repeat_interleave(3, 1); kh, vh = three(k.half()), three(v.half()); kl, vl = three(k) - kh, three(v) - vh; bank = bank.double()
+    global ok; good = got <= lim; ok &= good; print(f"{'ok  ' if good else 'FAIL'} {name}: {got:.4g} (limit {lim:g})", flush=True)
+def plain(q, k, v, rel, sink, bank, p0, slide, near=K.NEAR, low=0, store=torch.Tensor.half):
+    """reference in fp64: q [m,24,128] at positions p0.., k, v [n,8,128] = everything from position 0, as `store` gives them back (fp16); what that loses is added for tokens nearer than `near` to the query and not before `low`; bank [16,1024]"""
+    o = []; n = len(k); P = torch.arange(n, device=q.device); three = lambda t: t.double().repeat_interleave(3, 1); kh, vh = three(store(k)), three(store(v)); kl, vl = three(k) - kh, three(v) - vh; bank = bank.double()
     for a in range(0, len(q), 64):
         x, y = q[a:a + 64].double(), rel[a:a + 64].double(); d = torch.arange(p0 + a, p0 + a + len(x), device=q.device)[:, None] - P[None]; c = (d < near) & (P[None] >= low)
         s = (torch.einsum("mhd,nhd->hmn", x, kh) + torch.einsum("mhd,nhd->hmn", x, kl) * c) * 128 ** -.5 + torch.einsum("mhr,rmn->hmn", y, bank[:, d.clamp(0, 1023)] * ((d >= 0) & (d < 1024)))
@@ -53,7 +53,9 @@ def ring():
     w = World(5000)
     for codec, lim in (("int8", 2e-2), ("int4", 2e-1)):
         kv = K.KV(w.bank, max_ctx=8192, ring=codec); i = kv.new(); a = 0; e = 0
-        for n in CUTS: R = run(kv, w, i, a, a + n, [2], width=steps(n)); e = max(e, err(R[2], w.want(a, a + n, 2))); a += n
+        x = []
+        for n in CUTS: R = run(kv, w, i, a, a + n, [2], width=steps(n)); e = max(e, err(R[2], w.want(a, a + n, 2))); codec == "int8" and x.append(each(R[2], w.want(a, a + n, 2, store=K.int8))); a += n
+        if x: say("int8 rings with the last tokens exact against the same in PyTorch, median token", torch.cat(x).median().item(), 2e-6)
         say(f"{codec} rings against 16-bit history, worst piece", e, lim)
 def tiers():
     w = World(6000)

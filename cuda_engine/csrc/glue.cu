@@ -4,6 +4,7 @@
 //         top values / ids [m][K], sorted. One block a row: a histogram of 4,096 slices between the largest logit and 60 below it, then the slice that matters once more in 4,096 parts, so the
 //         limit is exact to 4e-6 in the logit. Order of the rules: temperature, top_k, top_p over what is left. The draw is argmax(logit / T + Gumbel noise), which is a draw from the softmax.
 // Sources: docs/FORMAT.md for the packing, engine/codebook.py for the table rule; transformers models/inkling2_loop (Apache-2.0) for the norm.
+// build: WIDTH=1 PREFILL=0
 #include "dense.cuh"
 struct Emb { const u32* where; const u8* q4; const half* s4; const u8* q3; const half* s3; const u8* tail; const half* alpha; const bf16* plain; const u32* lut; const float *lev3, *lev4, *sign, *mix, *norm; };   // where [token] = tier << 30 | row in the tier
 extern __shared__ float sm[];

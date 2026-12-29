@@ -105,10 +105,11 @@ class FakeEngine(Engine):
         if self.reply is not None and (t := self.reply(q["t"][:n])) is not None: v[t] += self.boost
         return v
 
-    def prefill(self, s, tokens, loop_exit=False, hidden=False):
+    def prefill(self, s, tokens, loop_exit=False, hidden=False, wide=0):
         q = self._get(s); tokens = list(tokens)
         if len(tokens) > PIECE: raise ValueError(f"at most {PIECE} tokens in one piece")
-        self._check(q, tokens); self._room(len(tokens) * self.token_bytes // (4 if q["kv"] == "compact" else 1)); [self._read(q, tokens[a:a + 512], 1 if loop_exit else 0) for a in range(0, len(tokens), 512)]
+        self._check(q, tokens); self._room(len(tokens) * self.token_bytes // (4 if q["kv"] == "compact" else 1)); a = 0
+        while a < len(tokens): k = next((x for x in (2048, 1024) if x <= min(len(tokens) - a, wide, self.wide)), 512); self._read(q, tokens[a:a + k], 1 if loop_exit else 0); a += k
         self.pre += len(tokens); self.log.append(("prefill", s, len(tokens)))
         if self.prefill_s: time.sleep(self.prefill_s * len(tokens))
         x = torch.from_numpy(self._logits(q, len(q["t"]))).to(self.device); return (x, torch.stack([state(h, (4, self.hidden_size)) for h in q["h"][-len(tokens):]]).to(self.device)) if hidden else x
@@ -127,7 +128,7 @@ class FakeEngine(Engine):
             q["high"] = max(q["high"], len(q["t"])); X.append(torch.from_numpy(self._logits(q, len(q["t"])))); hidden and H.append(torch.stack([state(h, (4, self.hidden_size)) for h in q["h"][-len(t):]]).to(self.device))
         self.pre += sum(len(t) for _, t in items); self.log.append(("many", tuple(s for s, _ in items), rows)); x = torch.stack(X).to(self.device); return (x, H) if hidden else x
 
-    def step(self, items, mask=None, budget=0, hidden=False):
+    def step(self, items, mask=None, budget=0, hidden=False, draw=None, logits=True):
         items = [(s, list(t)) for s, t in items]; m = sum(len(t) for _, t in items)
         if not 1 <= m <= WIDTH: raise ValueError(f"{m} tokens in one step, allowed 1..{WIDTH}")
         if len({s for s, _ in items}) != len(items): raise ValueError("a sequence appears twice")
@@ -147,6 +148,10 @@ class FakeEngine(Engine):
             i = torch.arange(self.vocab, device=self.device); x = x.masked_fill(((k[:, i >> 5] >> (i & 31)) & 1) == 0, float("-inf"))
         self.steps += 1; self.log.append(("step", tuple(s for s, _ in items), m, budget))
         if self.step_s: time.sleep(self.step_s)
+        if draw is not None:
+            from .scheduler import draw as pick
+            if len(draw) != m: raise ValueError("draw: one entry for every token")
+            t = pick(x, [T for T, _ in draw], [1.] * m, [0] * m, {i: k for i, (T, k) in enumerate(draw) if T > 0}); return x if logits else None, torch.stack(hid).to(self.device) if hidden else None, torch.tensor(t, dtype=torch.int32, device=self.device)
         return (x, torch.stack(hid).to(self.device)) if hidden else x
 
     def stats(self): return dict(kv_used=self._used(), kv_limit=self.kv_limit, launches=self.launches, steps=self.steps, prefill_tokens=self.pre, sequences=len(self.seq), saved=len(self.blobs))

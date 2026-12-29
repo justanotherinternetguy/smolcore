@@ -68,6 +68,7 @@ class Engine(ABC):
         hidden=True -> (logits, hidden states of all these tokens [n, ...]), the same rows as step(hidden=True) gives."""
 
     piece = 512             # most tokens that one prompt reads in one launch; prefill cuts longer pieces there
+    wide = 0                # 1024 or 2048: prefill then also takes wide=N and reads whole groups of so many tokens (at most N) in one launch, with the same bits; 0 = this engine does not
     mixed = ()              # row counts of the launches that several prompts can share, ascending; () = this engine has none
     def prefill_many(self, items, hidden=False):
         """Read pieces of several prompts in one launch (docs/PREFILL_MANY.md). items = [(s, tokens)]: 1..min(chats, WIDTH) different sequences, each with more than WIDTH and at most `piece` tokens; a piece takes its tokens rounded up to 32 rows, all together at most mixed[-1] rows.
@@ -76,10 +77,12 @@ class Engine(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def step(self, items, mask=None, budget=0, hidden=False):
+    def step(self, items, mask=None, budget=0, hidden=False, draw=None, logits=True):
         """One decoding step. items = [(s, [tokens])], every s at most once, every list non-empty, at most WIDTH tokens in total. All tokens are appended to their sequence;
         the caller removes rejected guesses with truncate. -> logits float32 [m, vocab], one row for every token in the order given: row i is the prediction for what FOLLOWS token i.
         mask: None, or uint32 [m, ceil(vocab / 32)] (numpy or tensor); token t is allowed in row i when bit t & 31 of mask[i, t >> 5] is set; others come back as -inf.
+        draw: None, or one (temperature, key) for every token fed: then the engine also chooses the token that follows it, the best one at temperature 0, else the one with the largest logit / temperature + noise(key, token)
+        (scheduler.noise): a draw from softmax(logits / temperature) that depends only on the key, 0 <= key < 2^64. -> (logits, hidden states, int32 [m] on the engine's device); what was not asked for is None. logits=False: only with draw, saves time.
         budget: 0 = exact. C > 0 = at most C different experts per layer in this step (inexact, only for --spec moe-budget).
         hidden=True -> (logits, hidden states before the output layer, float32 [m, ...]: [m, 2304], or [m, 4, 2304] = three loop exits and the final state).
         The rows of one sequence do not depend on which other sequences share the step, up to rounding (exact in fake.py)."""

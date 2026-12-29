@@ -1,5 +1,5 @@
-# Where everything in NCore comes from
-State: 26 Dec 2026. Kept by the owner of **audit**. "Checked" means that a named script was run and its output read.
+# Where everything in smolcore comes from
+State: 26 Dec 2026. Kept by the owner of **audit**. "Checked" means that a named script was run and its output read. smolcore was called NCore until 26 Dec 2026; the text below was written under that name; only the two headings with the name were changed.
 
 ## Clean-room statement
 NCore's kernels, loader, cache, guessing and server were written by us from the sources listed below. The rule at first spoke only of Fermion's compiled files; since 26 Dec 2026, about 04:15 UTC, it covers every file of the installed package (docs/RULES.md). What happened, exceptions included:
@@ -62,10 +62,11 @@ Papers used for methods (no code taken unless a file says so): QTIP 2406.11235, 
 3. Free use has limits (section 1): personal, research and education, or organisations under US$1M revenue and US$1M funding, which must register commercial use.
 4. The Apache-2.0 licence and notice for any code taken from `transformers`.
 
-## What must not be shipped with NCore
+## What must not be shipped with smolcore
 - Fermion's compiled files or Python package, in whole or part.
 - Weights in any form, unless under the Fermion licence with its notices. "Any form" includes `.ncut3`, `.3inst`, hot experts at 4 bits, the extracted or fitted rotations and signs, `results/ncore_codebook.pt`, golden activations, and a drafter trained on Neutrino-2: by the licence's wording ("converted, re-encoded or otherwise adapted ... extracted into another format") we treat all of these as Derivatives.
 - Anything that uses Neutrino-2's outputs or activations to train a model that is not itself a Derivative (section 4.1). A drafter attached to Neutrino-2 is a Derivative and stays under the same licence.
 - Exam data and stored answers in `results/`.
 - `docs/OWNERS.md`, `docs/RULES.md` and `docs/DESIGN.md`: working papers with agent ids and names of machines and users (decided by the lead, 26 Dec 2026). They stay in the working sets and the Git repository.
 - This list is about the code repository. The smoltrino weights and `smolcore_side.pt` (the same file as `results/ncore_side.pt`) are published separately, under the Fermion Community License 1.1: huggingface.co/interwebguy/smoltrino.
+- `one_plus_exp` in csrc/fused_moe_gemv.cu (27 Dec 2026): 1 + e^x with one rounding. The steps and constants are those the CUDA compiler itself produces for `1.f + expf(x)` in our own source, read from the PTX of our own build; written out so that the prompt kernels keep their bits when the compiler may no longer choose the rounding.

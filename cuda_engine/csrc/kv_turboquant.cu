@@ -3,14 +3,16 @@
 // Out: append: store entries of the last RN tokens (and the first 64). seal: page + koff / voff + head * bytes: fp16 [64][128] if TQ = 0, else the block mean, the lengths and the bit planes of kv_codec.cuh.
 // One block of a head: mean over its 64 tokens (4-bit, SealKV's idea: removes what all tokens share and a rotation cannot), rest divided by its length, coordinates rounded to the levels of kv_codec.cuh.
 #include "kv_codec.cuh"
-// build: WIN=1 CODEC=0 TQ=0
-// build: WIN=1 CODEC=1 TQ=0
-// build: WIN=1 CODEC=2 TQ=0
+// build: WIN=1 CODEC=0 TQ=0 NEAR=32
+// build: WIN=1 CODEC=1 TQ=0 NEAR=32 -fmad=false
+// build: WIN=0 CODEC=0 TQ=1 EST=0 KC=3 KF=2 VC=3 VF=2 -fmad=false
+// build: WIN=1 CODEC=2 TQ=0 -fmad=false
 // build: WIN=0 CODEC=0 TQ=0
-// build: WIN=0 CODEC=0 TQ=1 EST=0 KC=2 KF=2 VC=2 VF=1
-// build: WIN=0 CODEC=0 TQ=1 EST=1 KC=2 KF=2 VC=2 VF=2
-// build: WIN=0 CODEC=0 TQ=2 KC=8 KS=1 VC=8 VS=1 VP=0
-// build: WIN=0 CODEC=0 TQ=2 KC=4 KS=2 VC=8 VS=1 VP=2
+// build: WIN=0 CODEC=0 TQ=0 NEAR=32
+// build: WIN=0 CODEC=0 TQ=1 EST=0 KC=2 KF=2 VC=2 VF=1 -fmad=false
+// build: WIN=0 CODEC=0 TQ=1 EST=1 KC=2 KF=2 VC=2 VF=2 -fmad=false
+// build: WIN=0 CODEC=0 TQ=2 KC=8 KS=1 VC=8 VS=1 VP=0 -fmad=false
+// build: WIN=0 CODEC=0 TQ=2 KC=4 KS=2 VC=8 VS=1 VP=2 -fmad=false
 struct Run { int slot, P, E, row, n, E2, r6, r7; };
 
 // grid (rows / 8, 8 heads, 2), block 256: warp w stores row 8 x + w of k and v, whichever chat it belongs to
@@ -20,7 +22,8 @@ extern "C" __global__ void append(const float* k, const float* v, const Run* run
   if ((WIN ? p < end - 1040 : p >= 64 && p < end - 336)) return;
   const float* s = (z ? v : k) + ((size_t)(R.row + n) * NKV + h) * D + lane * 4; float X[4] = {s[0], s[1], s[2], s[3]}; if constexpr (ROT) rot<4>(X, lane);
   const size_t b = ((size_t)(R.slot * 2 + z) * NKV + h) * RN + place(p); put<CODEC>(store + b * VB, scale + b, lane, X);
-  if (NEAR && p >= end - LN) { const u32 a = two(X[0], X[1]), c = two(X[2], X[3]); *(uint2*)&near[(((size_t)(R.slot * 2 + z) * NKV + h) * LN + p % LN) * D + lane * 4] = make_uint2(rest(X[0], X[1], a), rest(X[2], X[3], c)); }
+  if constexpr (CODEC == 1) { if (NEAR && p >= end - LN) { u32 o[2]; loss<4>(X, o); *(uint2*)&near[(((size_t)(R.slot * 2 + z) * NKV + h) * LN + p % LN) * D + lane * 4] = make_uint2(o[0], o[1]); } }
+  else if (NEAR && p >= end - LN) { const u32 a = two(X[0], X[1]), c = two(X[2], X[3]); *(uint2*)&near[(((size_t)(R.slot * 2 + z) * NKV + h) * LN + p % LN) * D + lane * 4] = make_uint2(rest(X[0], X[1], a), rest(X[2], X[3], c)); }
 }
 #if TQ == 1
 template <int C, int F> __device__ void encode(const float* k, const float* v, const Run& R, int u, int h, int z, const u8* src, u8* to) {

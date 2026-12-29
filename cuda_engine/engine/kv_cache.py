@@ -9,8 +9,8 @@ Layouts of q, k, v, rel, sink: csrc/kv_attention.cu. A graph is recorded once pe
 Modes: see plan(). Sealed blocks in fp16, or TurboQuant-like codes of 1 to 4.5 bits (csrc/kv_codec.cuh), bits chosen per layer and pass (LoopKV).
 40 sliding layers: rings of 1,024 + 16 entries, fp16 / int8 / int4. 8 full layers: the first 64 tokens and the last 256..335 in fp16, everything between in sealed blocks of 64 tokens, one page a block for all 8 layers;
 pages never change, so sequences share them (fork) and only the ring part (`state`) is copied. How far back a sequence can go: 16 tokens, or any length while it is under 1,040 tokens, or a `save`d point.
-Layers with 16-bit stores also keep what fp16 loses of the newest tokens (`near`, 2 NEAR entries): a query reads the last NEAR tokens exactly. After truncate by more than NEAR tokens, or a fork that far back, these are missing before the cut:
-the next NEAR - 1 tokens then read some near tokens in plain fp16 (error about 1e-4 instead of 1e-6, other bits than a sequence that never took the detour). Who needs equal bits goes back to a saved point."""
+Layers with fp16 or int8 stores also keep what these lose of the newest tokens (`near`, 2 NEAR entries): a query reads the last NEAR tokens exactly. After truncate by more than NEAR tokens, or a fork that far back, these are missing before the cut:
+the next NEAR - 1 tokens then read some near tokens from the plain store (fp16: error about 1e-4 instead of 1e-6, other bits than a sequence that never took the detour). Who needs equal bits goes back to a saved point."""
 import json, os, torch, numpy as np
 from cuda_engine import nv
 B, W, SINK, RING, HOT, NEAR = 64, 256, 64, 1040, 336, 32; CODE = dict(fp16=0, int8=1, int4=2); VB = (256, 128, 64); KEEP = 268 << 20
@@ -39,6 +39,9 @@ def sim(x, bits, est=0, mean=True, fine=True):
     if est: y = sg * l * len8(s); R2 = rotation(1, x.device); r = (x - y) @ R2.T; y = y + len8(1.2533141 * r.square().mean(-1, keepdim=True).sqrt()) * torch.where(r >= 0, 1., -1.) @ R2
     else: rho = len8(s * 128 / (t * l).sum(-1, keepdim=True)); y = sg * rho * (l if fine else lc[c])
     return ((y + m) @ R).view(n, h, 128)
+def int8(x):
+    """x [.., 128] -> what an int8 ring gives back"""
+    s = (x.float().abs().amax(-1, keepdim=True) / 127).half().float(); return (s * (x.float() / s.clamp(min=1e-7)).round().clamp(-127, 127)).half().float()
 # ---- LoopVQ: one code for the same token in all three passes of a stored layer
 def vq_norm(x):
     """x [n, 3, 8, 128] (n a multiple of 64) -> unit-size rest, its length, block mean (as stored), each [n, 3, 8, .]"""
@@ -72,15 +75,16 @@ def plan(mode):
     return json.load(open(os.path.join(os.path.dirname(__file__), "kv_plans.json")))[mode]["cells"]
 def plan_ring(mode):
     """ring format that a named plan was made for; fp16 for every other mode"""
+    if mode == "fp16" or mode.startswith("tq"): return "fp16"
     return json.load(open(os.path.join(os.path.dirname(__file__), "kv_plans.json"))).get(mode, {}).get("ring", "fp16")
 class KV:
-    def __init__(s, bank, max_ctx=8192, mode="fp16", ring="fp16", slots=1, chunks=(10, 46), books=None, exact=False, many=1, dev="cuda"):
-        """exact: steps with the slow fp32 kernel, the yardstick (always used for est and dyn). chunks: blocks that share the tokens of one step, sliding and full layers.
+    def __init__(s, bank, max_ctx=8192, mode="fp16", ring="fp16", slots=1, chunks=None, books=None, exact=False, many=1, dev="cuda"):
+        """exact: steps with the slow fp32 kernel, the yardstick (always used for est and dyn). chunks: blocks that share the tokens of one step, sliding and full layers; None = (6, 12) for 16-bit history, the best of a sweep on 48 SMs (26 Dec), (10, 46) for the packed modes, not measured with fewer. Another number changes the last bits of steps, not of prompt pieces.
         many: most sequences that read prompt pieces in one launch (docs/PREFILL_MANY.md), at most 16"""
-        s.max_ctx, s.mode, s.slots, s.C, s.exact, s.many, s.dev, s.plan = max_ctx, mode, slots, chunks, exact, many, dev, plan(mode); s.codec = CODE[ring]; s.np = (max_ctx + B - 1) // B; s.bank = bank.to(dev).transpose(1, 2).half().contiguous(); s.bank32 = bank.to(dev).transpose(1, 2).float().contiguous() if exact or any(c and (c.get("est") or c.get("dyn")) for c in s.plan) else None
+        chunks = chunks or ((6, 12) if (mode, ring) == ("fp16", "fp16") else (10, 46)); s.max_ctx, s.mode, s.slots, s.C, s.exact, s.many, s.dev, s.plan = max_ctx, mode, slots, chunks, exact, many, dev, plan(mode); s.codec = CODE[ring]; s.np = (max_ctx + B - 1) // B; s.bank = bank.to(dev).transpose(1, 2).half().contiguous(); s.bank32 = bank.to(dev).transpose(1, 2).float().contiguous() if exact or any(c and (c.get("est") or c.get("dyn")) for c in s.plan) else None
         s.ring = torch.zeros(40, slots, 2, 8, RING, VB[s.codec], dtype=torch.uint8, device=dev); s.scale = torch.zeros(40, slots, 2, 8, RING if s.codec else 1, dtype=torch.int16, device=dev)
         s.hot = torch.zeros(8, slots, 2, 8, SINK + HOT, 256, dtype=torch.uint8, device=dev); s.runs = torch.zeros(16, 8, dtype=torch.int32, device=dev)
-        s.fine = [j for j in range(48) if (s.codec == 0 if j in SLIDE else s._store(j)[2]["TQ"] == 0)]; s.near = torch.zeros(max(1, len(s.fine)), slots, 2, 8, 2 * NEAR, 128, dtype=torch.half, device=dev)      # what fp16 loses of the last tokens, layers with 16-bit stores
+        s.fine = [j for j in range(48) if (s.codec < 2 if j in SLIDE else s._store(j)[2]["TQ"] == 0)]; s.near = torch.zeros(max(1, len(s.fine)), slots, 2, 8, 2 * NEAR, 128, dtype=torch.half, device=dev)      # what the store loses of the last tokens, layers with fp16 or int8 stores
         s.pt = torch.zeros(slots, s.np, dtype=torch.int64, device=dev); s.part = torch.zeros(max(max(4, slots) * 8 * 16 * max(chunks), 16 * 24 * 16) * 130, device=dev); s.cnt = torch.zeros(16 * 8, dtype=torch.int32, device=dev)      # partial sums of a step: up to 4 groups of 16 rows for 2 chats with 8 tokens each
         s.off, s.page = [], 0                                                                                                                           # byte offsets of keys and values of each full layer in a page
         for c in s.plan:
@@ -95,7 +99,7 @@ class KV:
     # ---- kernels
     def _fn(s, file, name, **D):
         key = (file, *sorted(D.items()))
-        if key not in s.M: s.M[key] = nv.Module(f"csrc/{file}.cu", D)
+        if key not in s.M: s.M[key] = nv.Module(f"csrc/{file}.cu", D, ("-fmad=false",) if file != "kv_attention_fp32" and (D["CODEC"] or D["TQ"]) else ())      # packed history: the source alone says how it rounds; the 16-bit kernels keep the compiler's choices they were released with
         return s.M[key].fn(name)
     def _store(s, j):
         if j in FULL:
@@ -105,7 +109,7 @@ class KV:
             return s.hot[f], s.scale[0], D
         return s.ring[SLIDE.index(j)], s.scale[SLIDE.index(j)], dict(WIN=1, CODEC=s.codec, TQ=0)
     def _near(s, j, D):
-        """layers with 16-bit stores: the ring of the lost halves, and the kernels are told to use it"""
+        """layers with fp16 or int8 stores: the ring of what the store loses, and the kernels are told to use it"""
         if j not in s.fine: return s.near[0]
         D["NEAR"] = NEAR; return s.near[s.fine.index(j)]
     def _cb(s, f): c = s.plan[f]; return s.books[c["vq"]][c["p"]] if c and "vq" in c else s.scale[0]

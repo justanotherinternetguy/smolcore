@@ -4,6 +4,8 @@
   features [short]       audit item 16: streaming, remembered prefix, JSON schema, tool call, cancelling, guesses taken back, 4 chats at once, all over HTTP; short: one JSON answer, nothing about taken-back guesses, no comparison of the 4 chats with each alone
   grammar [arm ...]      audit item 15: right guesses in JSON answers and tool calls; arms: with (the helper chooses among allowed tokens) | without (it does not; wrong ones are cut afterwards)
   same                   deep review 5.4: guessing off and on give the same answer where nothing compared them before: an answer past 1,100 tokens (older history sealed), top_p, a JSON schema, tool calls, and a prompt from the prefix cache; all above temperature 0
+  door [FILE]            the start of a user who gives nothing but a model file: python -m cuda_engine.serve --model FILE as a process of its own, so without a helper (all other pieces add one), one streamed answer, the model's name, and the end by SIGTERM. At most 60 s
+                         With NCORE_CACHE=FOLDER also: how many kernels this start compiles; none is allowed. Fill the folder first, without the card, with setup.py alone: NCORE_CACHE=FOLDER python -m cuda_engine.setup --arch sm_120
 Every line of numbers also goes to results/ncore_serve_real.jsonl. Last line REAL-TEST-OK, or exit 1. The questions are practice questions of our own or of guess36, none from an exam."""
 import http.client, json, sys, threading, time
 import jsonschema
@@ -14,12 +16,17 @@ DRAFT = str(__import__("pathlib").Path.home() / "models36/neutrino-2-draft-serve
 def check(name, ok, note=""): print(("ok   " if ok else "FAIL ") + name + (f"   {note}" if note != "" else ""), flush=True); ok or BAD.append(name)
 def note(**k): print("    ", json.dumps(k), flush=True); open("results/ncore_serve_real.jsonl", "a").write(json.dumps(dict(k, at=round(time.time()), args=sys.argv[1:])) + "\n")
 def user(s): return dict(role="user", content=s)
+COMPILED = []
+def listen():
+    """from now on COMPILED names every kernel file that this process compiles instead of finding it stored"""
+    from cuda_engine import nv; real = nv.r.nvrtcCreateProgram; nv.r.nvrtcCreateProgram = lambda src, name, *a: (COMPILED.append(name.decode()), real(src, name, *a))[1]
 def start(extra):
+    listen()
     for port in range(18000, 18100):
         a = serve.options(["--model", W, "--port", str(port), "--ctx", "16k", *(["--drafter", DRAFT] if "--drafter" not in extra else []), *extra])
         try: __import__("socket").create_server(("127.0.0.1", port)).close(); break
         except OSError: continue
-    web, s = serve.make(a); s.start(); threading.Thread(target=web.serve_forever, daemon=True).start(); note(what="start", **s.started); return a, web, s
+    web, s = serve.make(a); s.start(); threading.Thread(target=web.serve_forever, daemon=True).start(); note(what="start", compiled=dict(__import__("collections").Counter(COMPILED)), **s.started); return a, web, s
 def post(port, b, path="/v1/chat/completions"):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=100); c.request("POST", path, json.dumps(b), {"content-type": "application/json"}); r = c.getresponse(); x = r.read(); c.close(); return r.status, x
 def ask(port, **b): s, x = post(port, b); assert s == 200, x[:300]; return json.loads(x)
@@ -130,8 +137,30 @@ def same(s, port):
     c = again["usage"]["prompt_tokens_details"]["cached_tokens"]; check("a prompt from the prefix cache = read afresh, both with guesses", strip(again) == strip(off["resumed"]) and c > 1000, f"{c} tokens from the cache"); n = off["long"]["usage"]["completion_tokens"]; check("the long answer is long enough to say something, and guesses were taken back", n > 1100 and d["guessed"] > d["right"] > 200, (n, d)); note(what="same", tokens={k: r["usage"]["completion_tokens"] for k, r in off.items()}, **d)
 
 
+def door(file=W, port=18377):
+    import os, signal, subprocess
+    from pathlib import Path
+    own = os.environ.get("NCORE_CACHE"); built = lambda: {f.name for f in Path(own).glob("*.cubin")} if own else set(); before = built()
+    t = time.time(); p = subprocess.Popen([sys.executable, "-m", "cuda_engine.serve", "--model", file, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); L = []; name = "neutrino-2" if Path(file).name == "neutrino-2-server.weights" else Path(file).stem
+    for l in p.stdout:
+        L.append(l.rstrip())
+        if l.startswith("start: "): break
+    said = "\n".join(L); ready = "is ready" in said; about = f"{name}: a smaller version of Neutrino-2, the model by Fermion Research. Not made or endorsed by Fermion Research."; check("the server starts with nothing but --model", ready and f"with {name} " in said and "Powered by Neutrino, Fermion Research" in said and (about in L) == (name != "neutrino-2"), f"{time.time() - t:.0f} s, {L}" if ready else L[-5:])
+    if ready:
+        m, why, use, n = stream(port, messages=[user("Name three rivers of Europe.")], max_tokens=60, temperature=0, reasoning_effort="none", model="neutrino-2"); check("one streamed answer, also to a client that asks for neutrino-2", len(m["content"]) > 10 and n > 10, repr(m["content"][:200]))
+        r = ask(port, messages=[user("Say yes.")], max_tokens=3, reasoning_effort="none"); check("the answer names the model that runs", r["model"] == name, r["model"])
+        if own: late = built() - before; check("setup.py had built every kernel: nothing was compiled at this start or for the first answers", before and not late, f"{len(before)} kernels stored before, {len(late)} compiled")
+        else: print("     compiles not counted: NCORE_CACHE names no folder of its own", flush=True)
+    p.send_signal(signal.SIGTERM)
+    try: end = p.wait(20); L += p.stdout.read().splitlines()
+    except subprocess.TimeoutExpired: p.kill(); end = "still there after 20 s"
+    check("SIGTERM ends it with exit 0, last line stopped", end == 0 and L[-1] == "stopped", (end, L[-1]))
+
+
 def main():
-    what, *rest = sys.argv[1:]; k = next((i for i, x in enumerate(rest) if x.startswith("--")), len(rest)); args, extra = rest[:k], rest[k:]; t = time.time(); a, web, s = start(extra); n = s.ask(lambda: len(s.e.G))
+    if sys.argv[1] == "door": door(*sys.argv[2:]); print("REAL-TEST-OK" if not BAD else f"FAILED {len(BAD)}: {BAD}"); return bool(BAD)
+    what, *rest = sys.argv[1:]; k = next((i for i, x in enumerate(rest) if x.startswith("--")), len(rest)); args, extra = rest[:k], rest[k:]; t = time.time(); extra += ["--no-card-draw"] if what == "guess" and "--card-draw" not in extra else []          # `guess` gives the scheduler the random numbers of generate, so the scheduler has to draw
+    a, web, s = start(extra); n = s.ask(lambda: len(s.e.G))
     try: guess(s, args) if what == "guess" else features(s, a.port, "short" in args) if what == "features" else same(s, a.port) if what == "same" else grammar(s, a.port, args)
     finally:
         m = s.ask(lambda: len(s.e.G)); check("no graph of the model was recorded after the server said ready (audit item 10)", m == n, f"{n} before, {m} after"); web.shutdown(); s.close(); web.server_close()

@@ -124,8 +124,28 @@ def test_budget(gpu):
         from cuda_engine import nv
         for M in (2, 4, 8, 16): nv.compile((nv.ROOT / "csrc/moe_spec_verify.cu").read_text(), dict(M=M), sm="sm_120")
         print("budget: 200 random cases keep the cap, the protected experts and the exact tokens; the kernel compiles for M = 2, 4, 8, 16 (not run: no GPU asked for)")
+def test_plan():
+    """Spec.start / line / more / take, the calls for one plan over several chats: a made-up helper that is right 4 times of 5, three chats, some rounds with a copy from the tree, the number made and sent drawn at random"""
+    rg = random.Random(3); text = [[rg.randrange(1000, 60000) for _ in range(400)] for _ in range(3)]; text[2] = text[2][:60] * 7
+    class Made:
+        one_by_one = True
+        def begin(s, t, h=None, at=None): s.x = list(t); s.T = next(q for q in text if q[:len(t)] == s.x)
+        def feed(s, t, h=None, at=None): s.x += t
+        def guesses(s, k, guide=None):
+            for j in range(k): r = random.Random(f"{len(s.x)}/{j}").random(); yield (s.T[len(s.x) + j] if r < .8 else 7), .8
+    sp = S.Spec(lambda: S.Both(S.SuffixGuesser(), S.DraftGuesser(Made())), S.StepCost(draft=(.02, .06)), needs_hidden=True); at = [100] * 3; [(sp.open(q, text[q][:100]), sp.accept(q, text[q][100:101], 0, 0)) for q in range(3)]; at = [101] * 3; sp.width(3); kinds = set(); early = 0
+    while min(400 - a for a in at) > 20:
+        sent = {}
+        for q in range(3): sp.start(q, 6)
+        for q in rg.sample(range(3), 3):
+            for _ in range(rg.randrange(5)):
+                p, n, ms = sp.line(q); assert n <= len(p) <= 6 and all(0 < x <= 1 for x in p); old = list(sp.r[q]["t"]); more = sp.more(q); new = sp.line(q); assert new[1] == n + more and sp.r[q]["t"][:n] == old and (more or len(new[0]) == new[1])
+            n = sp.line(q)[1]; kinds.add(sp.r[q]["kind"]); assert (sp.line(q)[2] == (0., 0.)) == (sp.r[q]["more"] is None); z = rg.randrange(n + 1); early += z < n; g = sp.take(q, z); assert len(g) == z and q not in sp.r; sent[q] = g
+        for q, g in sent.items(): T = text[q][at[q]:at[q] + len(g) + 1]; ok = S.check(g, T); sp.accept(q, T[:ok + 1], len(g), ok, all_fed=[text[q][at[q] - 1]] + g); at[q] += ok + 1
+    assert "helper" in kinds and "copy" in kinds and early > 20; p = sp.w[0][0].real("helper", .8); assert .65 < p < .92, p; [sp.close(q) for q in range(3)]; assert not (sp.c or sp.w or sp.r); print(f"one plan for several chats: start, line, more, take keep the record right (chance of a helper's guess {p:.2f}, true .80); guesses made and not sent teach too")
 if __name__ == "__main__":
     torch.set_num_threads(2); G = "gpu" in sys.argv
     if "budget" in sys.argv: test_budget(G)
-    else: test_tree(); test_recycle(); test_begin(); test_speed(); test_exact(); test_chats(); test_width(); test_fair(); test_budget(G)
+    elif "plan" in sys.argv: test_plan()
+    else: test_tree(); test_recycle(); test_begin(); test_speed(); test_exact(); test_chats(); test_plan(); test_width(); test_fair(); test_budget(G)
     print("SPEC-TEST-OK")

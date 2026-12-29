@@ -39,7 +39,7 @@ __device__ __forceinline__ u32 rest(float a, float b, u32 h) { return two(a - h2
 // a launch for prompt pieces may hold several chats: which of the 16 rows of runs unit x belongs to, if row i has count(i) units; x becomes the number within that chat; -1: none
 template <class F> __device__ __forceinline__ int chat(int& x, F count) { for (int i = 0; i < 16; i++) { const int c = count(i); if (x < c) return i; x -= c; } return -1; }
 #ifndef NEAR
-#define NEAR 0                                                               // > 0 (16-bit stores only): a query reads keys and values of the last NEAR tokens, itself included, with the halves that fp16 loses
+#define NEAR 0                                                               // > 0 (fp16 and int8 stores): a query reads keys and values of the last NEAR tokens, itself included, with what the store loses
 #endif
 constexpr int LN = NEAR ? 2 * NEAR : 1;                                      // entries of the ring of lost halves [slot][key, value][8][LN][D] fp16; a step of 16 after 16 tokens were taken back needs NEAR + 15
 constexpr float STEP4 = 0.3352f;                                            // best step of a uniform 16-level quantiser for a unit normal
@@ -55,6 +55,11 @@ template <int KIND, int CPL> __device__ __forceinline__ void get(const u8* p, co
       UN for (int i = 0; i < CPL; i++) x[i] = s * ((float)((w[i / 8] >> (o + 4 * (i & 7))) & 15) - 7.5f); }
   }
 }
+// what an int8 store loses of a vector: x - fp16(what get() gives back), as halves; CPL coordinates a lane, all lanes of the warp take part. (fp16 stores: rest() of two())
+template <int CPL> __device__ __forceinline__ void loss(const float* x, u32* o) {
+  float a = 0, y[CPL]; UN for (int i = 0; i < CPL; i++) a = fmaxf(a, fabsf(x[i])); UN for (int s = 1; s < D / CPL; s *= 2) a = fmaxf(a, __shfl_xor_sync(~0u, a, s));
+  const float st = h2f(f2h(a / 127.f)), inv = 1.f / fmaxf(st, 1e-7f); UN for (int i = 0; i < CPL; i++) y[i] = st * (float)max(-127, min(127, (int)rintf(x[i] * inv)));
+  UN for (int i = 0; i < CPL / 2; i++) o[i] = rest(x[2 * i], x[2 * i + 1], two(y[2 * i], y[2 * i + 1])); }
 // a whole warp (4 coordinates a lane, already in the basis of the codec) writes one vector
 template <int KIND> __device__ __forceinline__ void put(u8* p, u16* scale, int lane, const float* x) {
   if constexpr (KIND == 0) ((uint2*)p)[lane] = make_uint2(f2h(x[0]) | (u32)f2h(x[1]) << 16, f2h(x[2]) | (u32)f2h(x[3]) << 16);

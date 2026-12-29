@@ -59,11 +59,12 @@ def check(name, raw, l, j, widths=(1, 2, 4, 8), keep=None, tol=0., xs=None, many
         x = torch.randn(m, D, generator=g, device="cuda") if xs is None else xs[:m].contiguous().cuda(); x = x / x.pow(2).mean(-1, keepdim=True).sqrt() if xs is None else x; out = torch.full((m, D), 7., device="cuda"); M.add(nv.Direct(), j, x, out, m); nv.sync(); y, ids, w = R(x)
         a = ids.sort(-1)[0]; b = M.ids[j, :m].long().sort(-1)[0]; same = bool((a == b).all()); err = ((out.double() - y).norm(dim=-1) / y.norm(dim=-1)).max().item(); worst = max(worst, err)
         print(f"{name} m={m}: same experts {same}, relative error {err:.2e}, distinct experts {len(ids.unique())}", flush=True); assert same and err < tol, "WRONG"
-    for m in {*widths, *many} - {1}:                                                     # a token must get the same bits whether it runs alone or with others: checking guesses is then exact
+    # a token must get the same bits alone and with others (checking guesses is then exact), within the steps and within the prompt kernels. Not between the two: until released-6 the steps keep released-4's kernels and router
+    for m in {*widths, *many} - {1}:
         if 1 not in widths: break
         x = torch.randn(m, D, generator=g, device="cuda"); a, b = torch.zeros(m, D, device="cuda"), torch.zeros(m, D, device="cuda"); M.add(nv.Direct(), j, x, a, m)
-        for i in range(min(m, 8)): M.add(nv.Direct(), j, x[i:i + 1], b[i:i + 1], 1)
-        nv.sync(); n = min(m, 8); same = torch.equal(a[:n], b[:n]); print(f"{name} m={m}: bit for bit equal to one token at a time {same}", flush=True); assert same, "WRONG"
+        for i in range(min(m, 8)): (M.add if m in M.widths else M._many)(nv.Direct(), j, x[i:i + 1], b[i:i + 1], 1, None)
+        nv.sync(); n = min(m, 8); same = torch.equal(a[:n], b[:n]); print(f"{name} m={m}: bit for bit equal to one token at a time in the same kernels {same}", flush=True); assert same, "WRONG"
     print(f"{name}: memory {M.vram() / 1e6:.1f} MB"); return worst
 def budget(raw, l=8, j=8):
     """expert budget: the pick kernel of engine/speculator.py (owner spec) between router and experts, against its PyTorch rule; token 0 is exact"""
@@ -92,13 +93,13 @@ def widths_same(raw):
             bad[m] = bad.get(m, 0) + (not torch.equal(o, r[1]))
     print("layers (of 48) where a token's bits differ from m = 1, by m:", bad, flush=True); assert not any(bad.values()), "WRONG"
 def many_same(raw):
-    """prompt pieces of every kind of size: every row (real tokens, and rows of zeros between them like the padding between chats) must have the bits of one token at a time"""
+    """prompt pieces of every kind of size: every row (real tokens, and rows of zeros between them like the padding between chats) must have the bits of one token at a time in the same kernels"""
     S = (32, 64, 128, 256, 512, 640); M = moe.MoE(raw, layers=[0, 8, 23], widths=(1,), many=max(S)); bad = {m: 0 for m in S}
     for l, j in ((0, 0), (8, 20), (23, 47)):
         g = torch.Generator("cuda").manual_seed(l); x = torch.randn(max(S), D, generator=g, device="cuda"); x[:, 0] += 3 * (torch.arange(max(S), device="cuda") % 5); x[50:64] = 0; x[200:224] = 0; one = torch.zeros_like(x)
-        for i in range(max(S)): M.add(nv.Direct(), j, x[i:i + 1], one[i:i + 1], 1)
+        for i in range(max(S)): M._many(nv.Direct(), j, x[i:i + 1], one[i:i + 1], 1, None)
         for m in S: o = torch.zeros(m, D, device="cuda"); M.add(nv.Direct(), j, x[:m], o, m); nv.sync(); bad[m] += int((o != one[:m]).any(1).sum())
-    print("rows with other bits than one token at a time, 3 layers, by size of the piece:", bad, flush=True); assert not any(bad.values()), "WRONG"
+    print("rows with other bits than one token at a time in the same kernels, 3 layers, by size of the piece:", bad, flush=True); assert not any(bad.values()), "WRONG"
 def golden_all(raw):
     """every logical layer on the real hidden states of results/ncore_golden (engine/ref.py, owner core): 8 tokens at once, one at a time, and 32 at once"""
     from cuda_engine.tests import golden; M = moe.MoE(raw, widths=(1, 8), many=32); bad = 0; worst = {}

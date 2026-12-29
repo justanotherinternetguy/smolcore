@@ -1,3 +1,4 @@
+// Up to 16 tokens (steps) the engine loads csrc/fused_moe_step.cu instead, released-4's text, until released-6; of this file it uses the GROUPED build.
 // fused_moe_gemv.cu : the expert part of one logical layer. Regime 1 (WIDTH tokens, 1..16) and, with -DGROUPED, regime 2 (any number of tokens).
 //   In : x fp32 [m, 2304] normalised hidden states. Out: out fp32 [m, 2304] = sum over the 8 chosen experts of w x expert(x).
 // Launches, in order: moe_score (router logits; rotated input as BYTES signed bytes per value), moe_topk or moe_topk_budget, moe_gu, moe_dn, moe_sum. Merged launches (top 8 with gate/up, output rows with their sum, or all in one with global waiting) were measured and are slower at every m.
@@ -9,6 +10,8 @@
 // build: WIDTH=4
 // build: WIDTH=8
 // build: GROUPED=1
+// build sm_120: GROUPED=1 BYTES=3 LOOKUP=0 COPIES=2 CHUNK=48 HALVES=1 PART=16 INDEX=0 TABLE4=1 STRAIGHT=0 -maxrregcount=128 -fmad=false
+// build sm_120: GROUPED=1 BYTES=3 LOOKUP=0 COPIES=1 CHUNK=48 HALVES=1 PART=16 INDEX=0 TABLE4=0 TERN=1.22402644f -maxrregcount=128
 #ifndef WIDTH
 #define WIDTH 1
 #endif
@@ -34,6 +37,19 @@ __device__ __forceinline__ float half2f(const unsigned short h) { float f; asm("
 
 __device__ __forceinline__ bool kept(const Side& S, const unsigned* bits, int u) { return S.live == ~0u || bits[S.live * 36 + (u >> 5)] >> (u & 31) & 1; }   // cut units keep old values in hid: they count as 0
 
+// Rounding. The compiler may round a * b + c once or twice, for every copy of a loop anew. The many-token kernels (GROUPED) therefore say it: fmaf by name, compiled with -fmad=false. They say exactly what the compiler had chosen, so the bits
+// are those of the builds before that change (tests/moe_w22/same_code.py compares the machine code), not those of the steps, which keep released-4's kernels and its other router. Still the compiler's choice: builds for 3-level tables (TERN), because of one line in dct whose copies it rounds differently
+#ifdef GROUPED
+__device__ __forceinline__ float madd(float c, float a, float b) { return fmaf(a, b, c); }
+__device__ __forceinline__ float one_plus_exp(float x) {                      // 1 + 2^k 2^f with one rounding; k is kept in the low bits of t, x log2(e) = k + f in two steps
+    const float t = __fmaf_rd(__saturatef(fmaf(x, 0x1.77313ap-8f, .5f)), 252.f, 12582913.f), k = t - 12583039.f, f = fmaf(x, 0x1.4ae0cp-26f, fmaf(x, 0x1.715476p+0f, -k)), scale = __uint_as_float(__float_as_uint(t) << 23); float e; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(f));
+    return fmaf(e, scale, 1.f);
+}
+#else
+#define madd(c, a, b) ((c) + (a) * (b))
+#define one_plus_exp(x) (1.f + expf(x))
+#endif
+
 // ---- fast Hadamard transform and 9 x 9 mix in shared memory: v[pairs][9 H] -> y = Q^T v (signs already applied, scale 1/sqrt(H) left to the caller)
 template<int N> __device__ __forceinline__ void fly(float* r) {
     #pragma unroll
@@ -51,7 +67,8 @@ template<int N> __device__ __forceinline__ void pass(float* v, int len, int stri
         for (int i = 0; i < N; i++) v[b + i * stride] = r[i];
     }
 }
-template<int H> __device__ __forceinline__ void rotate(float* v, int pairs, const float* O, int nt) {
+struct Mat { float m[81]; __device__ __forceinline__ float operator[](int i) const { return m[i]; } };      // the 9 x 9 matrix as an argument by value, in constant memory: read through a pointer its 81 values filled 94 registers a thread, and only 2 blocks of moe_hrot fitted into an SM instead of 7
+template<int H, class MAT> __device__ __forceinline__ void rotate(float* v, int pairs, const MAT& O, int nt) {
     pass<16>(v, pairs * 9 * H, 1, nt); __syncthreads(); pass<H / 16>(v, pairs * 9 * H, 16, nt); __syncthreads();
     for (int j = threadIdx.x; j < pairs * H; j += nt) {
         float* p = v + (j / H) * 9 * H + j % H; float a[9], b[9];
@@ -60,7 +77,7 @@ template<int H> __device__ __forceinline__ void rotate(float* v, int pairs, cons
         #pragma unroll
         for (int i = 0; i < 9; i++)
             #pragma unroll
-            for (int c = 0; c < 9; c++) b[c] += O[i * 9 + c] * a[i];
+            for (int c = 0; c < 9; c++) b[c] = madd(b[c], O[i * 9 + c], a[i]);
         #pragma unroll
         for (int i = 0; i < 9; i++) p[i * H] = b[i];
     }
@@ -70,49 +87,111 @@ template<int H> __device__ __forceinline__ void rotate(float* v, int pairs, cons
 __device__ __forceinline__ void peak(const float* v, int pairs, int len, unsigned* mx, int nt) {
     for (int p = threadIdx.x; p < pairs; p += nt) mx[p] = 0;
     __syncthreads();
-    for (int p = 0; p < pairs; p++) { float a = 0; for (int i = threadIdx.x; i < len; i += nt) a = fmaxf(a, fabsf(v[p * len + i])); atomicMax(mx + p, __float_as_uint(a)); }
+    for (int p = 0; p < pairs; p++) { float a = 0; for (int i = threadIdx.x; i < len; i += nt) a = fmaxf(a, fabsf(v[p * len + i])); const unsigned w = __reduce_max_sync(~0u, __float_as_uint(a)); if (!(threadIdx.x & 31)) atomicMax(mx + p, w); }
     __syncthreads();
 }
-__device__ __forceinline__ void split(const float* v, float inv, unsigned (&o)[BYTES]) {      // 4 values -> their signed bytes, highest digit first, order of the values reversed
+__device__ __forceinline__ void split(const float* v, float inv, unsigned (&o)[BYTES], int* sum = 0) {      // 4 values -> their signed bytes, highest digit first, order of the values reversed; sum: each digit's values are added to it
     #pragma unroll
     for (int d = 0; d < BYTES; d++) o[d] = 0;
     #pragma unroll
     for (int k = 0; k < 4; k++) {
         int q = __float2int_rn(v[k] * inv);
         #pragma unroll
-        for (int d = BYTES - 1; d >= 0; d--) { const int c = (int)(signed char)q; o[d] |= (unsigned)(c & 255) << 8 * (3 - k); q = (q - c) >> 8; }
+        for (int d = BYTES - 1; d >= 0; d--) { const int c = (int)(signed char)q; o[d] |= (unsigned)(c & 255) << 8 * (3 - k); q = (q - c) >> 8; if (sum) sum[d] += c; }
     }
 }
 
-// one router logit: a whole warp works on one (token, expert); the same order of additions in every path, so that all paths give the same bits
-__device__ __forceinline__ float logit(const float* x, const unsigned char* q, const unsigned short* sc, int lane) {
-    float a = 0;
-    for (int p = lane; p < 144; p += 32) {
-        const uint4 c = ((const uint4*)q)[p]; const unsigned w[4] = {c.x, c.y, c.z, c.w}; float s = 0;
-        #pragma unroll
-        for (int i = 0; i < 4; i++) { const float4 f = ((const float4*)x)[4 * p + i]; const unsigned u = w[i]; s += ((int)(u & 255) - 127) * f.x + ((int)(u >> 8 & 255) - 127) * f.y + ((int)(u >> 16 & 255) - 127) * f.z + ((int)(u >> 24) - 127) * f.w; }
-        a += s * half2f(sc[p >> 2]);
-    }
+// ---- router logits on the tensor cores. x (not rotated) becomes BYTES signed bytes per value like every other activation; the router's bytes are 8-bit already, with one fp16 size per expert and 64 inputs.
+// A block takes 8 tokens and 1 / PARTS of the experts. The 36 runs of 64 inputs are added in 4 parts of 9, always in the same order, so that a token gets the same bits at every width.
+// q = signed bytes in mma order [8 sets of 16 experts][72 steps of 32 inputs][32 lanes][16 bytes] and sc [36][128], both from engine/moe.py (`router_layout`)
+extern __shared__ __align__(128) char shared[];          // dynamic (more than the 48 KB that static variables may use, at most 99 KB on consumer Blackwell: Blackwell tuning guide); the host reads the sizes from *_BYTES
+#ifdef GROUPED
+enum { SEATS = 8, PARTS = 1 };
+#else
+enum { SEATS = least(M, 8), PARTS = 2 };
+#endif
+struct ScoreShared {
+    alignas(128) signed char X[SEATS * BYTES * 2304 + 256]; float part[4][SEATS][128 / PARTS]; unsigned mx[SEATS];
+    __device__ __forceinline__ signed char* row(int u, int d) { return X + (u * BYTES + d) * 2304 + (u & 3) * 32 + (u >> 2) * 128; }      // the 4 users of a product 32 bytes apart modulo 128: no bank conflicts
+};
+extern "C" { __constant__ int SCORE_BYTES = sizeof(ScoreShared); }
+__device__ __forceinline__ void router(int b, int m, const float* x, const uint4* q, const unsigned short* sc, const float* bias, float* sel, float* sig) {
+    ScoreShared& Z = *(ScoreShared*)shared; enum { B = Cols::products(SEATS), SETS = 8 / PARTS }; const int t = threadIdx.x, lane = t & 31, g = lane >> 2, m0 = b / PARTS * 8, from = b % PARTS * SETS, n = least(SEATS, m - m0); x += (size_t)m0 * 2304;
+    peak(x, n, 2304, Z.mx, 512);
+    for (int i = t; i < n * 576; i += 512) { const int j = i / 576, r = i % 576; unsigned o[BYTES]; split(x + 4 * i, Cols::TOP / fmaxf(__uint_as_float(Z.mx[j]), 1e-30f), o); for (int d = 0; d < BYTES; d++) ((unsigned*)Z.row(j, d))[r] = o[d]; }
+    __syncthreads(); const signed char* y[B];
     #pragma unroll
-    for (int s = 16; s; s >>= 1) a += __shfl_xor_sync(~0u, a, s);
-    return a;
-}
-// ---- router logits (blocks 0..8m-1: 16 experts each) and rotated inputs (blocks 8m..9m-1). grid (9 m), block 512; any m
-extern "C" __global__ void moe_score(const float* __restrict__ x, const unsigned char* __restrict__ q, const unsigned short* __restrict__ sc, const float* __restrict__ bias, const signed char* __restrict__ sign, const float* __restrict__ O,
-                                     float* __restrict__ sel, float* __restrict__ sig, unsigned* __restrict__ xd, float* __restrict__ xs) {
-    const int b = blockIdx.x, t = threadIdx.x, all = gridDim.x / 9 * 8;
-    if (b < all) {
-        const int m = b >> 3, e = (b & 7) * 16 + (t >> 5); const float a = logit(x + m * 2304, q + e * 2304, sc + e * 36, t & 31);
-        if (!(t & 31)) { const float s = 1.f / (1.f + expf(-a)); sig[m * 128 + e] = s; sel[m * 128 + e] = s + bias[e]; }
-        return;
+    for (int k = 0; k < B; k++) y[k] = Z.row(Cols::user(k, g, n), Cols::digit(k, g, n)) + 8 * (lane & 3);
+    for (int u = t >> 5; u < 4 * SETS; u += 16) {
+        const int set = u >> 2, p = u & 3; float a[(SEATS + 3) / 4][2] = {}; int k[(SEATS + 3) / 4]; bool mine[(SEATS + 3) / 4];
+        for (int run = 9 * p; run < 9 * p + 9; run++) {
+            int c[B][4] = {};
+            #pragma unroll
+            for (int h = 2 * run; h < 2 * run + 2; h++) {
+                const uint4 w = q[((from + set) * 72 + h) * 32 + lane];
+                #pragma unroll
+                for (int j = 0; j < B; j++) HybWarp::mma(c[j], w.x, w.y, w.z, w.w, *(const uint2*)(y[j] + 32 * h));
+            }
+            #pragma unroll
+            for (int v = 0; v < (SEATS + 3) / 4; v++) {
+                float s[2]; mine[v] = Cols::get(c, lane, n, v, k[v], s);
+                #pragma unroll
+                for (int i = 0; i < 2; i++) if (mine[v]) a[v][i] = madd(a[v][i], s[i], half2f(sc[run * 128 + (from + set) * 16 + 8 * i + g]));
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < (SEATS + 3) / 4; v++) if (mine[v]) { Z.part[p][k[v]][set * 16 + g] = a[v][0]; Z.part[p][k[v]][set * 16 + 8 + g] = a[v][1]; }
     }
-    __shared__ float v[2304]; __shared__ unsigned mx[1]; const int m = b - all;
-    for (int i = t; i < 2304; i += 512) v[i] = x[m * 2304 + i] * sign[i];
+    __syncthreads();
+    for (int i = t; i < n * SETS * 16; i += 512) {
+        const int j = i / (SETS * 16), r = i % (SETS * 16), e = from * 16 + r; const float a = ((Z.part[0][j][r] + Z.part[1][j][r]) + (Z.part[2][j][r] + Z.part[3][j][r])) * (fmaxf(__uint_as_float(Z.mx[j]), 1e-30f) / Cols::TOP), s = 1.f / one_plus_exp(-a);
+        sig[(m0 + j) * 128 + e] = s; sel[(m0 + j) * 128 + e] = s + bias[e];
+    }
+}
+#ifndef FLIGHT
+#define FLIGHT 4                         // a thread asks for so many pieces of 16 bytes of a tile's inputs before it waits for the first
+#endif
+#ifndef INDEX
+#define INDEX 0                          // 1 (many tokens): moe_gemm_gu reads its inputs straight from the tokens' rows, which then lie as [step of 32 inputs][digit][quarter of a tile][8 bytes]
+#endif
+#if TABLE4                               // the kernels that write digits also write 127 x the sum of each digit of a vector, see TABLE4 in trellis_hyb.cuh
+#define SUMS(x) , x
+#else
+#define SUMS(x)
+#endif
+// ---- rotated input of token m, BYTES signed bytes per value; block 512
+template<class MAT> __device__ __forceinline__ void turn(int m, const float* x, const signed char* sign, const MAT& O, unsigned* xd, float* xs SUMS(int* xz)) {
+    __shared__ float v[2304]; __shared__ unsigned mx[1]; const int t = threadIdx.x;
+#if TABLE4
+    __shared__ int all[BYTES]; int sum[BYTES] = {}; if (t < BYTES) all[t] = 0;
+#endif
+    float h[5], g[5];                                              // all loads of a thread are under way together
+    #pragma unroll
+    for (int k = 0; k < 5; k++) { const int i = min(t + 512 * k, 2303); h[k] = x[(size_t)m * 2304 + i]; g[k] = sign[i]; }
+    #pragma unroll
+    for (int k = 0; k < 5; k++) if (t + 512 * k < 2304) v[t + 512 * k] = h[k] * g[k];
     __syncthreads(); rotate<256>(v, 1, O, 512); peak(v, 1, 2304, mx, 512);
     const float top = fmaxf(__uint_as_float(mx[0]), 1e-30f), inv = Cols::TOP / top;
-    for (int i = t; i < 576; i += 512) { unsigned o[BYTES]; split(v + 4 * i, inv, o); for (int d = 0; d < BYTES; d++) xd[m * (BYTES * 576) + d * 576 + i] = o[d]; }
+    for (int i = t; i < 576; i += 512) {
+        unsigned o[BYTES]; split(v + 4 * i, inv, o SUMS(sum));
+        for (int d = 0; d < BYTES; d++) xd[m * (BYTES * 576) + (INDEX ? ((i / 144 * 18 + i % 36 / 2) * BYTES + d) * 8 + i % 144 / 36 * 2 + (i & 1) : d * 576 + i)] = o[d];
+    }
     if (t == 0) xs[m] = top / Cols::TOP / 16.f;                    // 1 / sqrt(256)
+#if TABLE4
+    for (int d = 0; d < BYTES; d++) { const int w = __reduce_add_sync(~0u, sum[d]); if (!(t & 31)) atomicAdd(all + d, w); }
+    __syncthreads(); if (t < BYTES) xz[m * BYTES + t] = 127 * all[t];
+#endif
 }
+// up to 16 tokens both in one launch, grid (PARTS x ceil(m / 8) + m); many tokens: two launches, because the router's shared memory lets only one block at a time into an SM
+#ifndef GROUPED
+extern "C" __global__ void moe_score(const float* __restrict__ x, int m, const uint4* __restrict__ q, const unsigned short* __restrict__ sc, const float* __restrict__ bias, const signed char* __restrict__ sign, const float* __restrict__ O,
+                                     float* __restrict__ sel, float* __restrict__ sig, unsigned* __restrict__ xd, float* __restrict__ xs) {
+    const int b = blockIdx.x, all = (m + 7) / 8 * PARTS; if (b < all) router(b, m, x, q, sc, bias, sel, sig); else turn(b - all, x, sign, O, xd, xs);
+}
+#else
+extern "C" __global__ void moe_score(const float* __restrict__ x, int m, const uint4* __restrict__ q, const unsigned short* __restrict__ sc, const float* __restrict__ bias, float* __restrict__ sel, float* __restrict__ sig) { router(blockIdx.x, m, x, q, sc, bias, sel, sig); }
+extern "C" __global__ void moe_turn(const float* __restrict__ x, const signed char* __restrict__ sign, const Mat O, unsigned* __restrict__ xd, float* __restrict__ xs SUMS(int* __restrict__ xz)) { turn(blockIdx.x, x, sign, O, xd, xs SUMS(xz)); }
+#endif
 
 // ---- 8 experts per token and their weights (sum 8). grid (m), block 128
 extern "C" __global__ void moe_topk(const float* __restrict__ sel, const float* __restrict__ sig, int* __restrict__ ids, float* __restrict__ w) {
@@ -123,7 +202,10 @@ extern "C" __global__ void moe_topk(const float* __restrict__ sel, const float* 
     if (r < 8) { float a = 0; for (int i = 0; i < 8; i++) a += top[i]; ids[m * 8 + r] = e; w[m * 8 + r] = s / (a + 1e-20f) * 8.f; }
 }
 
-#if LOOKUP == 0
+#if TABLE4
+#define TABLE(tab) for (int i = threadIdx.x; i < 1024 * COPIES; i += blockDim.x) ((unsigned*)tab)[i] = HybWarp::shifted((unsigned)lut[i / COPIES]); const HybWarp::Aux aux{tab, (int)(threadIdx.x % COPIES)};
+#define TABSIZE (512 * COPIES)
+#elif LOOKUP == 0
 #define TABLE(tab) for (int i = threadIdx.x; i < 1024 * COPIES; i += blockDim.x) tab[i] = lut[i / COPIES]; if (threadIdx.x < 64) ((unsigned*)(tab + 1024 * COPIES))[threadIdx.x] = HybWarp::select(threadIdx.x << 26); const HybWarp::Aux aux{tab, (int)(threadIdx.x % COPIES)};
 #define TABSIZE (1024 * COPIES + 32)
 #else
@@ -142,7 +224,6 @@ template<int T, int B> __device__ __forceinline__ void rows(int rate, const unsi
     #undef CASE
 }
 #define DIGITS(n) ((n) + 32)             // bytes per digit row: 32 more, so that the digits of a value lie in different banks
-extern __shared__ __align__(16) char shared[];           // dynamic (more than the 48 KB that static variables may use, at most 99 KB on consumer Blackwell: Blackwell tuning guide); the host reads the sizes from *_BYTES
 
 #ifdef TERN
 // 16 rows of a 3-level table, columns 560 a .. 560 a + 80 nw - 1 (nw <= 7 words a lane and row): word w of row pair i at p[(2 w + i) * 32 + lane], 20 trits, columns 20 nw q + 20 w ... of lane q
@@ -212,8 +293,9 @@ struct DnPart { signed char X[PAIRS][BYTES][DN_ROW]; float v[ROTATED ? 1 : ROUND
     float a[1152];
 #endif
     unsigned mx[ROUND], use[4]; Side own[PAIRS]; short pair[PAIRS], at[128]; int np, end; };
-struct Shared { unsigned long long tab[TABSIZE]; Plan P; union alignas(16) { GuPart g; DnPart d; }; };   // one layout for all kernels of regime 1
-extern "C" { __constant__ int ONE_BYTES = sizeof(Shared); }
+struct Front { unsigned long long tab[TABSIZE]; Plan P; };
+struct Shared : Front { union alignas(16) { GuPart g; DnPart d; }; }; struct GuShared : Front { alignas(16) GuPart g; };   // one layout for all kernels of regime 1
+extern "C" { __constant__ int GU_BYTES = sizeof(GuShared), DN_BYTES = sizeof(Shared); }
 struct Range { int a, z; };                       // this SM's share of the row blocks: a run, so that few hidden vectors are needed
 __device__ __forceinline__ Range share(int N) { return {(int)((long long)N * blockIdx.x / gridDim.x), (int)((long long)N * (blockIdx.x + 1) / gridDim.x)}; }
 
@@ -354,74 +436,158 @@ extern "C" __global__ void moe_dn(const int* __restrict__ ids, const float* __re
 // ================= regime 2: many tokens (prompt reading), grouped by expert =================
 // moe_score, moe_topk, moe_group, moe_gemm (side 0), moe_hrot, moe_gemm (side 1), moe_sum. A tile is decoded once for up to CHUNK tokens; the products run on the tensor cores.
 #ifndef CHUNK
-#define CHUNK (BYTES == 3 ? 48 : 64)     // tokens per decoded tile, a multiple of 8; shared memory: CHUNK x BYTES x 576 bytes + table
+#define CHUNK (BYTES == 3 ? 48 : 64)     // most users per decoded tile, a multiple of 8
 #endif
-#define PART 16                          // blocks of 16 rows (= warps) per job
-struct Groups { int first[129], job[129], next[2]; };   // expert e: users list[first[e] .. first[e + 1] - 1]; job[side]: see jobs(); next = work counters of the two sides
+#ifndef HALVES
+#define HALVES 1                         // 2: the inputs of a tile come in two halves, so shared memory (CHUNK x BYTES x 576 / HALVES bytes + table) has room for twice the users; not for 3-level tables
+#endif
+#ifndef PART
+#define PART 16                          // blocks of 16 rows (= warps) per job; 32 x PART threads of up to 65,536 / (32 x PART) registers fill an SM
+#endif
+#ifndef STRAIGHT                         // 1: moe_hrot writes the hidden vectors in the order in which moe_gemm_dn reads them, so every warp loads its inputs itself: no copies, no waiting, no limit by shared memory. Not for 3-level tables
+#ifdef TERN
+#define STRAIGHT 0
+#else
+#define STRAIGHT 1
+#endif
+#endif
+struct Groups { int first[129], order[128], next[2], set[129]; };   // set: number of the first set of 8 users of expert e (STRAIGHT); expert e: users list[first[e] .. first[e + 1] - 1]; order: experts with most users first, so that short jobs fill the end of a layer; next = work counters of the two sides
 __device__ __forceinline__ int jobs(int n, int blocks) { return ((n + CHUNK - 1) / CHUNK) * ((blocks + PART - 1) / PART); }
 
 // ---- users of every expert (order inside a group does not matter: sums are exact integers, results are stored by place). grid 1, block 1024
-extern "C" __global__ void moe_group(const int* __restrict__ ids, int m, Groups* __restrict__ G, int* __restrict__ list) {
-    __shared__ int n[128], p[129]; const int t = threadIdx.x; if (t < 128) n[t] = 0;
+extern "C" __global__ void moe_group(const int* __restrict__ ids, int m, Groups* __restrict__ G, int* __restrict__ list, int* __restrict__ at) {      // at[place] = its number among the users of its expert
+    __shared__ int n[128], p[129], f[128]; const int t = threadIdx.x; if (t < 128) n[t] = 0;
     __syncthreads(); for (int i = t; i < 8 * m; i += 1024) atomicAdd(n + ids[i], 1);
-    __syncthreads(); if (t == 0) { int a = 0; for (int e = 0; e < 128; e++) { p[e] = a; a += n[e]; } p[128] = a; G->next[0] = G->next[1] = 0; }
-    __syncthreads(); if (t < 129) G->first[t] = p[t];
-    __syncthreads(); for (int i = t; i < 8 * m; i += 1024) list[atomicAdd(p + ids[i], 1)] = i;
+    __syncthreads(); if (t < 128) { int r = 0; for (int e = 0; e < 128; e++) r += n[e] > n[t] || (n[e] == n[t] && e < t); G->order[r] = t; }
+    if (t == 0) { int a = 0, b = 0; for (int e = 0; e < 128; e++) { p[e] = a; G->set[e] = b; a += n[e]; b += (n[e] + 7) / 8; } p[128] = a; G->set[128] = b; G->next[0] = G->next[1] = 0; }
+    __syncthreads(); if (t < 129) G->first[t] = p[t]; if (t < 128) f[t] = p[t];
+    __syncthreads(); for (int i = t; i < 8 * m; i += 1024) { const int q = atomicAdd(p + ids[i], 1); list[q] = i; at[i] = q - f[ids[i]]; }
 }
-// Digit rows of one tile (576 bytes each) without gaps. A warp reads 8 columns x 4 quarters of a row (144 bytes apart), 8 bytes each: every bank (32 x 4 bytes) is hit exactly twice if the rows of the 4 users of a product start at
-// 0, 64, 8, 72 bytes modulo 128. So even users come first, rows of users u and u + 2 alternating (576 = 4 x 128 + 64), odd users the same way 8 bytes further on
-struct GemmShared {
-    unsigned long long tab[TABSIZE]; alignas(128) signed char X[CHUNK * BYTES * 576 + 16]; int first[129], job, e, slot[CHUNK];
-    __device__ __forceinline__ signed char* row(int u, int d) { return X + (u & 1) * (CHUNK / 2 * BYTES * 576 + 8) + 576 * ((u >> 1 & 1) + 2 * ((u >> 2) * BYTES + d)); }
+// STRAIGHT: sets of 8 users, a set = [36 steps of 32 inputs][products][32 lanes][8 bytes], so one read of a warp is 256 bytes in a row
+enum { KINDS = Cols::products(8), READ = 256, SET = 36 * KINDS * READ };
+// where digit d of user u (of n in the same group) goes: product k of its set and column g, the inverse of Cols::user and Cols::digit
+__device__ __forceinline__ void place(int u, int d, int n, int& k, int& g) {
+    if (BYTES == 3 && n <= 2) { k = 0; g = 4 * u + d; return; }
+    const int z = BYTES * (u >> 2 & 1) + d; k = z >> 1; g = 2 * (u & 3) + (z & 1);
+}
+// Digit rows without gaps, HALVES 1: a warp reads 8 columns x 4 quarters of a row (144 bytes apart), 8 bytes each: every bank (32 x 4 bytes) is hit exactly twice if the rows of the 4 users of a product start at
+// 0, 64, 8, 72 bytes modulo 128. So even users come first, rows of users u and u + 2 alternating (576 = 4 x 128 + 64), odd users the same way 8 bytes further on. HALVES 2: quarters are 72 bytes apart, the starts
+// 0, 32, 64, 96 do it: rows of 4 users one after another (288 = 2 x 128 + 32). In both, the next 8 users lie SPAN bytes further on
+enum { WIDE = 576 / HALVES, SPAN = 4 * HALVES * BYTES * WIDE };
+struct GemmFront { unsigned long long tab[TABSIZE]; int first[129], job, e, from, slot[CHUNK] SUMS(high[CHUNK * BYTES]); };      // high: how much too high the sums of a user's digit are
+struct GemmShared : GemmFront {
+    alignas(128) signed char X[CHUNK * BYTES * WIDE + 16];
+    __device__ __forceinline__ signed char* row(int u, int d) {
+        return HALVES == 2 ? X + WIDE * ((u & 3) + 4 * ((u >> 2) * BYTES + d)) : X + (u & 1) * (CHUNK / 2 * BYTES * 576 + 8) + 576 * ((u >> 1 & 1) + 2 * ((u >> 2) * BYTES + d));
+    }
 };
-static_assert(CHUNK / 2 * BYTES * 576 % 128 == 0, "start of the odd users' rows");
-extern "C" { __constant__ int GEMM_BYTES = sizeof(GemmShared); }
-template<int T, int B> __device__ __forceinline__ void onetile(int rate, const unsigned* p, int lane, int n, GemmShared& Z, const HybWarp::Aux& a, int (*c)[4]) {
-    const signed char* x[B]; const int g = lane >> 2;
+static_assert(CHUNK % 8 == 0 && CHUNK / 2 * BYTES * 576 % 128 == 0, "start of the odd users' rows");
+extern "C" { __constant__ int GEMM_BYTES = INDEX ? sizeof(GemmFront) : sizeof(GemmShared), STRAIGHT_BYTES = STRAIGHT ? sizeof(GemmFront) : sizeof(GemmShared); }      // moe_gemm_gu, moe_gemm_dn
+// Where a tile's inputs come from. get(k, b): this lane's 8 bytes of product k at step b of the present half; half(h): bring the next half
+template<class Load> struct Copied { const signed char* const* x; const Load& load;             // x[k] = this lane's column of product k of the first 8 users; load waits for all warps
+    __device__ __forceinline__ void half(int h) const { load(h); }
+    __device__ __forceinline__ uint2 get(int k, int h, int b) const { return *(const uint2*)(x[k % KINDS] + k / KINDS * SPAN + 8 * b); } };
+struct InOrder { const char* p;                                                              // p = this lane's bytes of the group's first product at the tile's first step
+    __device__ __forceinline__ void half(int) const {}
+    __device__ __forceinline__ uint2 get(int k, int h, int b) const { return *(const uint2*)(p + k / KINDS * SET + ((b + h * (18 / HALVES)) * KINDS + k % KINDS) * READ); } };
+struct ByToken { const char* p; const unsigned* at;                                            // at[k] = this lane's column of product k in its token's row, tile's first step
+    __device__ __forceinline__ void half(int) const {}
+    __device__ __forceinline__ uint2 get(int k, int h, int b) const { return *(const uint2*)(p + at[k] + (b + h * (18 / HALVES)) * (32 * BYTES)); } };
+template<int R, int B, class From> __device__ __forceinline__ void onetile(const unsigned* p, int lane, const HybWarp::Aux& a, int (*c)[4], const From& x) {
+    const HybWarp::Lane<R> l(p, lane);
     #pragma unroll
-    for (int b = 0; b < B; b++) x[b] = Z.row(Cols::user(b, g, n), Cols::digit(b, g, n)) + 144 * (lane & 3);
-    switch (rate) { case 4: HybWarp::tile<4, B>(p, lane, x, a, c); break; case 5: HybWarp::tile<5, B>(p, lane, x, a, c); break; case 6: HybWarp::tile<6, B>(p, lane, x, a, c); break; case 7: HybWarp::tile<7, B>(p, lane, x, a, c); break; case 8: HybWarp::tile<8, B>(p, lane, x, a, c); break;
-#ifdef HOT
-        case HOT: HybWarp::tile<HOT, B>(p, lane, x, a, c); break;
-#endif
+    for (int h = 0; h < HALVES; h++) {
+        if (h) x.half(h);
+        #pragma unroll
+        for (int b = 0; b < 18 / HALVES; b++) {
+            const int s = 2 * (b + h * 9); const unsigned a0 = l.value(0, s, a), a1 = l.value(1, s, a), a2 = l.value(0, s + 1, a), a3 = l.value(1, s + 1, a);
+            #pragma unroll
+            for (int k = 0; k < B; k++) HybWarp::product(c[k], a0, a1, a2, a3, x.get(k, h, b));
+        }
     }
 }
+// the smallest compiled number of products that is enough for k: 1, then steps of 3 (BYTES 3) or 4 (BYTES 2), above 18 double steps
+template<int R, int B, class From> __device__ __forceinline__ void enough(int k, const unsigned* p, int lane, const HybWarp::Aux& a, int (*c)[4], const From& x) {
+    enum { MOST = Cols::products(CHUNK), STEP = BYTES == 3 ? 3 : 4, NEXT = least(MOST, B == 1 ? STEP : B < 18 ? B + STEP : B + 2 * STEP) };
+    if constexpr (B == MOST) onetile<R, B>(p, lane, a, c, x); else if (k <= B) onetile<R, B>(p, lane, a, c, x); else enough<R, NEXT>(k, p, lane, a, c, x);
+}
 // ---- one side for all tokens. side 0: gate and up rows -> hid; side 1: output rows x weight -> part. xd = signed bytes [vectors][BYTES][N], N = 2304 or 1152; vector = token (side 0) or place (side 1). grid (SMs), block 32 x PART
-template<int SIDE> __device__ __forceinline__ void gemm(const Side* S, const unsigned* tiles, const unsigned short* alpha, const unsigned short* live, const unsigned long long* lut, Groups* G, const int* list, const unsigned* xd, const float* xs, const float* w, float* out) {
-    enum { T = SIDE ? 2 : 4, N = 576 * T }; GemmShared& Z = *(GemmShared*)shared; TABLE(Z.tab) const int t = threadIdx.x, lane = t & 31, nt = blockDim.x, g = lane >> 2; enum { MOST = Cols::products(CHUNK), FEW = Cols::products(8) == 3 ? 3 : 4 };       // sizes compiled: 1, FEW, 2 FEW, 4 FEW, MOST products
-    if (t < 128) Z.first[t + 1] = jobs(G->first[t + 1] - G->first[t], blocks(S[t]));
+template<int SIDE> __device__ __forceinline__ void gemm(const Side* S, const unsigned* tiles, const unsigned short* alpha, const unsigned short* live, const unsigned long long* lut, Groups* G, const int* list, const unsigned* xd, const float* xs, const float* w, float* out SUMS(const int* xz)) {
+    enum { T = SIDE ? 2 : 4, N = 576 * T }; GemmShared& Z = *(GemmShared*)shared; TABLE(Z.tab) const int t = threadIdx.x, lane = t & 31, nt = blockDim.x, g = lane >> 2; enum { MOST = Cols::products(CHUNK) };
+    if (t < 128) { const int e = G->order[t]; Z.first[t + 1] = jobs(G->first[e + 1] - G->first[e], blocks(S[e])); }       // Z.first: first job of the expert in place t of the order
     if (t == 0) Z.first[0] = 0;
     __syncthreads(); if (t == 0) for (int e = 0; e < 128; e++) Z.first[e + 1] += Z.first[e];
+    constexpr bool STRAIT = STRAIGHT && SIDE == 1, TOKENS = INDEX && SIDE == 0;
     for (;;) {
         if (t == 0) Z.job = atomicAdd(&G->next[SIDE], 1);
         __syncthreads(); const int job = Z.job; if (job >= Z.first[128]) return;
-        if (t < 128 && Z.first[t] <= job && job < Z.first[t + 1]) Z.e = t;
-        __syncthreads(); const int e = Z.e, nblk = blocks(S[e]), rate = S[e].meta & 15, parts = (nblk + PART - 1) / PART, q = job - Z.first[e], blk = q % parts * PART + (t >> 5), from = G->first[e] + q / parts * CHUNK, n = min(CHUNK, G->first[e + 1] - from);
+        if (t < 128 && Z.first[t] <= job && job < Z.first[t + 1]) { Z.e = G->order[t]; Z.from = Z.first[t]; }
+        __syncthreads(); const int e = Z.e, nblk = blocks(S[e]), rate = S[e].meta & 15, parts = (nblk + PART - 1) / PART, q = job - Z.from, blk = q % parts * PART + (t >> 5), from = G->first[e] + q / parts * CHUNK, n = min(CHUNK, G->first[e + 1] - from);
         if (t < n) Z.slot[t] = list[from + t];
-        int c[MOST][4] = {}; const int W = HybWarp::words(rate); const unsigned* p = tiles + (size_t)S[e].off * 32 + (size_t)blk * T * 32 * W;
+#if TABLE4
+        if (t < n * BYTES) { const int s = list[from + t / BYTES]; Z.high[t] = xz[(SIDE ? s : s >> 3) * BYTES + t % BYTES]; }
+#endif
+        if (STRAIT || TOKENS) __syncthreads();                         // otherwise the first load waits
+        int c[MOST][4] = {}; const int W = HybWarp::words(rate);
         float unit = 1.f / 36.f; int steps = T, wide = 576;
 #ifdef TERN
         const int nw = ((S[e].meta >> 16) + 79) / 80; if (SIDE && rate == 11) { unit = TERN; steps = (nw + 6) / 7; wide = 560; }
 #endif
+        const signed char* x[Cols::products(8)];
+        #pragma unroll
+        for (int b = 0; b < Cols::products(8); b++) x[b] = Z.row(Cols::user(b, g, n), Cols::digit(b, g, n));
         for (int a = 0; a < steps; a++) {
-            __syncthreads();
-            for (int i = t; i < n * (BYTES * 36); i += nt) { const int j = i / (BYTES * 36), r = i % (BYTES * 36), d = r / 36, s = Z.slot[j]; const uint4 v = ((const uint4*)(xd + (size_t)(SIDE ? s : s >> 3) * (BYTES * N / 4) + (d * N + a * wide) / 4))[r % 36]; uint2* y = (uint2*)Z.row(j, d) + 2 * (r % 36); y[0] = {v.x, v.y}; y[1] = {v.z, v.w}; }
-            __syncthreads();
-            if (blk < nblk) {
-#ifdef TERN
-                if (SIDE && rate == 11) {
-                    const unsigned* y = tiles + (size_t)S[e].off * 32 + (size_t)(blk * nw + 7 * a) * 64; const int f = least(7, nw - 7 * a); const signed char* x[MOST];
+            auto load = [&](int h) {                                          // half h of tile a, all users: 8 bytes at a time
+                __syncthreads();
+#if HALVES == 1
+                enum { ROW = 36, USER = BYTES * ROW }; const int all = n * USER;
+                for (int i = t; i < all; i += nt * FLIGHT) {
+                    uint4 v[FLIGHT]; uint2* to[FLIGHT];
                     #pragma unroll
-                    for (int b = 0; b < MOST; b++) x[b] = Z.row(Cols::user(b, g, n), Cols::digit(b, g, n));
-                    if (n > 8) tern<MOST>(y, f, lane, x, c); else tern<Cols::products(8)>(y, f, lane, x, c);
-                    continue;
+                    for (int f = 0; f < FLIGHT; f++) { const int o = min(i + f * nt, all - 1), j = o / USER, r = o % USER, d = r / ROW, k = r % ROW; to[f] = (uint2*)(Z.row(j, d) + 16 * k); v[f] = *(const uint4*)((const char*)xd + (size_t)(SIDE ? Z.slot[j] : Z.slot[j] >> 3) * (BYTES * N) + d * N + a * wide + 16 * k); }
+                    #pragma unroll
+                    for (int f = 0; f < FLIGHT; f++) { to[f][0] = make_uint2(v[f].x, v[f].y); to[f][1] = make_uint2(v[f].z, v[f].w); }
+                }
+#else
+                for (int i = t; i < n * BYTES * WIDE / 8; i += nt) {
+                    const int j = i / (BYTES * WIDE / 8), r = i % (BYTES * WIDE / 8), d = r / (WIDE / 8), k = r % (WIDE / 8), q = k / (WIDE / 32), s = Z.slot[j]; const int from = HALVES == 2 ? 144 * q + 72 * h + 8 * (k % 9) : 8 * k;
+                    ((uint2*)Z.row(j, d))[k] = *(const uint2*)((const char*)xd + (size_t)(SIDE ? s : s >> 3) * (BYTES * N) + d * N + a * wide + from);
                 }
 #endif
-                const unsigned* y = p + a * 32 * W;
-                const int k = Cols::products(n);
-                if (MOST > 4 * FEW && k > 4 * FEW) onetile<T, MOST>(rate, y, lane, n, Z, aux, c); else if (k > 2 * FEW) onetile<T, least(4 * FEW, MOST)>(rate, y, lane, n, Z, aux, c); else if (k > FEW) onetile<T, least(2 * FEW, MOST)>(rate, y, lane, n, Z, aux, c); else if (k > 1) onetile<T, least(FEW, MOST)>(rate, y, lane, n, Z, aux, c); else onetile<T, 1>(rate, y, lane, n, Z, aux, c);
+                __syncthreads();
+            };
+            if (!STRAIT && !TOKENS) load(0);
+#ifdef TERN
+            if (SIDE && rate == 11) {
+                static_assert(HALVES == 1, "3-level tables need whole tiles");
+                if (blk >= nblk) continue;
+                const unsigned* y = tiles + (size_t)S[e].off * 32 + (size_t)(blk * nw + 7 * a) * 64; const int f = least(7, nw - 7 * a); const signed char* z[MOST];
+                #pragma unroll
+                for (int b = 0; b < MOST; b++) z[b] = x[b % Cols::products(8)] + b / Cols::products(8) * SPAN;
+                if (n > 8) tern<MOST>(y, f, lane, z, c); else tern<Cols::products(8)>(y, f, lane, z, c);
+                continue;
+            }
+#endif
+            const unsigned* y = tiles + ((size_t)S[e].off + (size_t)(least(blk, nblk - 1) * T + a) * W) * 32; const int k = Cols::products(n);       // warps beyond the last row only keep step with the others
+            const signed char* z[Cols::products(8)];
+            #pragma unroll
+            for (int b = 0; b < Cols::products(8); b++) z[b] = x[b] + WIDE / 4 * (lane & 3);
+            const InOrder in{(const char*)xd + (size_t)(G->set[e] + q / parts * (CHUNK / 8)) * SET + a * 18 * KINDS * READ + 8 * lane}; const Copied<decltype(load)> copied{z, load};
+            if ((STRAIT || TOKENS) && blk >= nblk) continue;
+            unsigned at[TOKENS ? MOST : 1];
+            #pragma unroll
+            for (int b = 0; b < (TOKENS ? MOST : 0); b++) at[b] = (unsigned)(Z.slot[Cols::user(b, g, n)] >> 3) * (BYTES * N) + (a * 18 * BYTES + Cols::digit(b, g, n)) * 32 + 8 * (lane & 3);
+            const ByToken rows{(const char*)xd, at};
+            switch (rate) {
+                #define CASE(R) case R: if constexpr (STRAIT) enough<R, 1>(k, y, lane, aux, c, in); else if constexpr (TOKENS) enough<R, 1>(k, y, lane, aux, c, rows); else enough<R, 1>(k, y, lane, aux, c, copied); break;
+                CASE(4) CASE(5) CASE(6) CASE(7) CASE(8) HOTCASES(CASE)
+                #undef CASE
             }
         }
+#if TABLE4
+        #pragma unroll
+        for (int b = 0; b < MOST; b++) if (b < Cols::products(n)) for (int i = 0; i < 2; i++) { const int q = 2 * (lane & 3) + i, z = Z.high[Cols::user(b, q, n) * BYTES + Cols::digit(b, q, n)]; c[b][i] -= z; c[b][2 + i] -= z; }
+#endif
         if (blk < nblk) {
             const float a0 = half2f(alpha[S[e].alpha + blk * 16 + g]) * unit, a1 = half2f(alpha[S[e].alpha + blk * 16 + 8 + g]) * unit; const int row = SIDE || S[e].live == ~0u ? blk * 8 + g : live[S[e].live + blk * 8 + g];
             #pragma unroll
@@ -429,29 +595,54 @@ template<int SIDE> __device__ __forceinline__ void gemm(const Side* S, const uns
                 int k; float y[2]; if (!Cols::get(c, lane, n, b, k, y)) continue;
                 const int s = Z.slot[k]; const float f = xs[SIDE ? s : s >> 3], u = y[0] * f * a0, v = y[1] * f * a1;
                 if (SIDE) { out[(size_t)s * 2304 + blk * 16 + g] = u * w[s]; out[(size_t)s * 2304 + blk * 16 + 8 + g] = v * w[s]; }
-                else if (row < 1152) out[(size_t)s * 1152 + row] = 4.f * tanhf(u * .25f) / (1.f + expf(-u)) * 25.f * tanhf(v * .04f);
+                else if (row < 1152) out[(size_t)s * 1152 + row] = 4.f * tanhf(u * .25f) / one_plus_exp(-u) * 25.f * tanhf(v * .04f);
             }
         }
         __syncthreads();
     }
 }
 extern "C" __global__ void moe_gemm_gu(const Side* __restrict__ S, const unsigned* __restrict__ tiles, const unsigned short* __restrict__ alpha, const unsigned short* __restrict__ live, const unsigned long long* __restrict__ lut, Groups* __restrict__ G, const int* __restrict__ list,
-                                       const unsigned* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ hid) { gemm<0>(S, tiles, alpha, live, lut, G, list, xd, xs, 0, hid); }
+                                       const unsigned* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ hid SUMS(const int* __restrict__ xz)) { gemm<0>(S, tiles, alpha, live, lut, G, list, xd, xs, 0, hid SUMS(xz)); }
 extern "C" __global__ void moe_gemm_dn(const Side* __restrict__ S, const unsigned* __restrict__ tiles, const unsigned short* __restrict__ alpha, const unsigned long long* __restrict__ lut, Groups* __restrict__ G, const int* __restrict__ list,
-                                       const unsigned* __restrict__ hd, const float* __restrict__ hs, const float* __restrict__ w, float* __restrict__ part) { gemm<1>(S, tiles, alpha, 0, lut, G, list, hd, hs, w, part); }
+                                       const unsigned* __restrict__ hd, const float* __restrict__ hs, const float* __restrict__ w, float* __restrict__ part SUMS(const int* __restrict__ hz)) { gemm<1>(S, tiles, alpha, 0, lut, G, list, hd, hs, w, part SUMS(hz)); }
 #endif
 
-// ---- hidden vectors: signs, Hadamard 128, 9 x 9, BYTES bytes per value. grid (places / 4), block 288
-extern "C" __global__ void moe_hrot(const int* __restrict__ ids, const Side* __restrict__ S, const unsigned* __restrict__ keep, const signed char* __restrict__ sign, const float* __restrict__ O, const float* __restrict__ hid, unsigned* __restrict__ hd, float* __restrict__ hs) {
-    __shared__ float v[4 * 1152]; __shared__ unsigned mx[4]; const int t = threadIdx.x, b = blockIdx.x * 4;
-    for (int i = t; i < 4608; i += 288) v[i] = !is_tern(S[ids[b + i / 1152]]) && kept(S[ids[b + i / 1152]], keep, i % 1152) ? hid[(size_t)b * 1152 + i] * sign[i % 1152] : 0.f;
-    __syncthreads(); rotate<128>(v, 4, O, 288);
-#ifdef TERN
-    __shared__ float a[1152]; for (int q = 0; q < 4; q++) { const Side& E = S[ids[b + q]]; if (is_tern(E)) dct(v + q * 1152, hid + (size_t)(b + q) * 1152, tern_list(E, keep), E.meta >> 16, a, 288); }
+// ---- hidden vectors: signs, Hadamard 128, 9 x 9, BYTES bytes per value. grid (places / 2), block 288. For many tokens they are written in reading order, see STRAIGHT
+extern "C" __global__ void moe_hrot(const int* __restrict__ ids, const Side* __restrict__ S, const unsigned* __restrict__ keep, const signed char* __restrict__ sign, const Mat O, const float* __restrict__ hid, unsigned* __restrict__ hd, float* __restrict__ hs
+#ifdef GROUPED
+    , const Groups* __restrict__ G, const int* __restrict__ at SUMS(int* __restrict__ hz)
 #endif
-    peak(v, 4, 1152, mx, 288);
-    for (int i = t; i < 1152; i += 288) { const int q = i / 288, j = i % 288; unsigned o[BYTES]; split(v + 4 * i, Cols::TOP / fmaxf(__uint_as_float(mx[q]), 1e-30f), o); for (int d = 0; d < BYTES; d++) hd[(size_t)(b + q) * (BYTES * 288) + d * 288 + j] = o[d]; }
-    if (t < 4) hs[b + t] = fmaxf(__uint_as_float(mx[t]), 1e-30f) / Cols::TOP * 0.08838834764831845f;
+    ) {
+    __shared__ float v[2 * 1152]; __shared__ unsigned mx[2]; const int t = threadIdx.x, b = blockIdx.x * 2;
+#if TABLE4
+    __shared__ int all[2 * BYTES]; if (t < 2 * BYTES) all[t] = 0;
+#endif
+    const Side side[2] = {S[ids[b]], S[ids[b + 1]]}; float h[8], g[8];                 // all loads of a thread are under way together
+    #pragma unroll
+    for (int k = 0; k < 8; k++) { h[k] = hid[(size_t)b * 1152 + t + 288 * k]; g[k] = sign[t + 288 * (k & 3)]; }
+    #pragma unroll
+    for (int k = 0; k < 8; k++) v[t + 288 * k] = !is_tern(side[k >> 2]) && kept(side[k >> 2], keep, t + 288 * (k & 3)) ? h[k] * g[k] : 0.f;
+    __syncthreads(); rotate<128>(v, 2, O, 288);
+#ifdef TERN
+    __shared__ float a[1152]; for (int q = 0; q < 2; q++) { const Side& E = S[ids[b + q]]; if (is_tern(E)) dct(v + q * 1152, hid + (size_t)(b + q) * 1152, tern_list(E, keep), E.meta >> 16, a, 288); }
+#endif
+    peak(v, 2, 1152, mx, 288);
+    for (int i = t; i < 576; i += 288) {
+        const int q = i / 288, j = i % 288; unsigned o[BYTES]; int sum[BYTES] = {}; split(v + 4 * i, Cols::TOP / fmaxf(__uint_as_float(mx[q]), 1e-30f), o, TABLE4 ? sum : 0);
+#if TABLE4
+        for (int d = 0; d < BYTES; d++) { const int w = __reduce_add_sync(~0u, sum[d]); if (!(t & 31)) atomicAdd(all + q * BYTES + d, w); }
+#endif
+#if defined(GROUPED) && STRAIGHT
+        const int e = ids[b + q], u = at[b + q], n = min(CHUNK, G->first[e + 1] - G->first[e] - u / CHUNK * CHUNK), step = j / 144 * 18 + j % 36 / 2, quarter = j % 144 / 36; unsigned* y = hd + (size_t)(G->set[e] + u / 8) * (SET / 4);
+        for (int d = 0; d < BYTES; d++) { int k, g; place(u % CHUNK, d, n, k, g); y[((step * KINDS + k) * READ + (4 * g + quarter) * 8) / 4 + (j & 1)] = o[d]; }
+#else
+        for (int d = 0; d < BYTES; d++) hd[(size_t)(b + q) * (BYTES * 288) + d * 288 + j] = o[d];
+#endif
+    }
+    if (t < 2) hs[b + t] = fmaxf(__uint_as_float(mx[t]), 1e-30f) / Cols::TOP * 0.08838834764831845f;
+#if TABLE4
+    __syncthreads(); if (t < 2 * BYTES) hz[b * BYTES + t] = 127 * all[t];
+#endif
 }
 
 // ---- sum over the 8 places, always in the same order. grid (9 m), block 256. A place whose expert has no output rows (deleted) adds nothing

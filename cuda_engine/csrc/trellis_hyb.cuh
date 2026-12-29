@@ -63,7 +63,10 @@ struct Hyb {
 #ifndef SELECT
 #define SELECT 0            // how the byte-permute selector (rotation + 4 signs) is made: 0 arithmetic | 1 table of 64 words in shared memory behind the {g, -g} table (slower: 23.6 against 21.7 us for the gate and up rows of one layer, shared memory becomes the limit)
 #endif
-#if LOOKUP
+#ifndef TABLE4
+#define TABLE4 0            // 1: the shared table has 4 bytes an entry, {127 + g}; -g comes from it by one subtraction. A read then hits 1 bank of shared memory instead of 2. The decoded bytes are 127 too high and unsigned (HybWarp::product), so a
+#endif                      // sum is too high by 127 x the sum of its digits: the kernels that write the digits also write their sums. For prompt kernels without 3-level tables: products 82.7 -> 77.9 ms at 512 tokens, 269.6 -> 255.8 at 2,048
+#if LOOKUP || TABLE4
 #undef SELECT
 #define SELECT 0
 #endif
@@ -111,6 +114,9 @@ struct HybWarp {
     }
     __device__ __forceinline__ static unsigned look(unsigned p, const Aux& a) {   // mixed window in the top 16 bits, low bits zero
         const unsigned i = Hyb::index(p);
+#if TABLE4
+        const unsigned g = ((const unsigned*)a.tab)[i * COPIES + a.lane]; return __byte_perm(g, 0xFEFEFEFEu - g, select(p));
+#endif
 #if LOOKUP == 1
         const unsigned long long v = a.tab[i];
 #else
@@ -140,10 +146,25 @@ struct HybWarp {
             e[0] = (h & 0xFFFF0000u) | (w[0] >> 16); e[1] = (h << 16) | (top(S) >> 16);
         }
         __device__ __forceinline__ unsigned value(int i, int n, const Aux& a) const {   // row i (0, 1), own step n -> 4 signed bytes, byte j = weight 3 - j
-            return R == 10 ? w[(i * 36 + n) % (W + 1)] : R == 9 ? look(top(S * i + 16 * n) & 0xFFFF0000u, a) : step(window(i, n), a);
+            return R == 10 ? shifted(w[(i * 36 + n) % (W + 1)]) : R == 9 ? look(top(S * i + 16 * n) & 0xFFFF0000u, a) : step(window(i, n), a);
         }
         __device__ __forceinline__ unsigned window(int i, int n) const { const int b = R * (n + 1); return b <= 16 ? e[i] << b : top(S * i + b - 16); }   // row i (0, 1), own step n
     };
+    __device__ __forceinline__ static unsigned shifted(unsigned v) { return TABLE4 ? (v ^ 0x80808080u) - 0x01010101u : v; }        // 4 signed bytes (-127 .. 127) -> the form of the table
+    // the same as mma for decoded weights, which are unsigned with TABLE4
+    __device__ __forceinline__ static void product(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, uint2 v) {
+#if TABLE4
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(v.x), "r"(v.y));
+#else
+        mma(c, a0, a1, a2, a3, v);
+#endif
+    }
+    // c += 16 rows x 32 inputs times 32 inputs x 8 columns: a0, a2 = this lane's 8 inputs of its first row, a1, a3 of its second row
+    __device__ __forceinline__ static void mma(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, uint2 v) {
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(v.x), "r"(v.y));
+    }
     // c[k][4] += the 16 rows x 8 columns of product k. x[k] = address (shared) of this lane's column at the tile's first input + 144 q.
     template<int R, int NB> __device__ __forceinline__ static void tile(const unsigned* p, int lane, const signed char* const* x, const Aux& a, int (*c)[4]) {
         const Lane<R> l(p, lane);
@@ -152,9 +173,7 @@ struct HybWarp {
             const unsigned a0 = l.value(0, 2 * b, a), a1 = l.value(1, 2 * b, a), a2 = l.value(0, 2 * b + 1, a), a3 = l.value(1, 2 * b + 1, a);
             #pragma unroll
             for (int k = 0; k < NB; k++) {
-                const uint2 v = *(const uint2*)(x[k] + 8 * b);
-                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+r"(c[k][0]), "+r"(c[k][1]), "+r"(c[k][2]), "+r"(c[k][3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(v.x), "r"(v.y));
+                mma(c[k], a0, a1, a2, a3, *(const uint2*)(x[k] + 8 * b));
             }
         }
     }

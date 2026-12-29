@@ -78,24 +78,26 @@ def widths():
         if not base: base = got; continue
         bad = sorted({(k[1], k[0]) for k in got if not torch.equal(got[k], base[k])}); differ[w] = bad; print(f"steps of {w}: {len(got) - len(bad)} of {len(got)} results bit-equal to steps of 1", bad[:6], f"largest difference of a logit {float((got['logits', 48] - base['logits', 48]).abs().max()):.1e}")
     assert not any(differ.values())
-def big(sizes=(40, 33, 17), mma=(False, True), tol=1e-3):
-    """the path for more than 16 tokens on all 48 layers: one piece of 40 tokens, then 17 + 23 (states carried over by the rings)"""
+def big(ways=(0, 33, 32, 22), tol=1e-3):
+    """the path for more than 16 tokens on all 48 layers: one piece of 40 tokens, then 17 + 23 (states carried over by the rings). ways: 0 = plain FMA, else the digits of the products on the tensor cores (csrc/prefill.cuh)"""
     from cuda_engine import nv
     raw = L.Raw(); T = torch.load(TAPS); ctl = torch.zeros(16, dtype=torch.int32, device="cuda"); d = DN.Dense(raw, ctl, slots=1, mmax=64, head=False)
-    for d.mma in mma:
-        worst = {}
+    for way in ways:
+        d.mma = way > 0; d.digits = way or d.digits; d.mods.clear(); worst = {}
         for a, b in ((0, 40), (0, 17), (17, 40)):
             n = b - a; put(ctl, pos=a, m=n); cut = lambda j, k: T[j, k][a:b].cuda(); g = nv.Direct(); d.blocks_from(T, 0, a, n, True)
             for j in range(48):
                 if j: d.moe[:n] = cut(j - 1, "moe")
                 d.add_in(g, j, n); d.att[:n] = cut(j, "att_raw").view(n, 24, 128); d.add_mid(g, j, n)
                 for k, x in dict(q=d.q, k=d.k, v=d.v, rel=d.rel, sink=d.sink, moe_in=d.x).items(): e = err(x[:n], cut(j, k)); worst[k] = max(worst.get(k, (0, 0)), (e, j))
-        print("many tokens,", "tensor cores:" if d.mma else "plain FMA:", {k: (f"{e:.1e}", j) for k, (e, j) in worst.items()}); assert max(worst.values())[0] < tol
+        print("many tokens,", f"tensor cores, digits {way}:" if way else "plain FMA:", {k: (f"{e:.1e}", j) for k, (e, j) in worst.items()}); assert max(worst.values())[0] < tol
 def many(sizes=((17, 40, 100), (19, 18, 17, 33, 64, 20, 21, 32), (300, 210)), room=640):
     """several prompts in one launch (shared=True) against each one alone: torch.equal for all outputs, states and logits. Real weights, random inputs in place of attention and experts; every chat has read 5 to 30 tokens before. Padding rows must stay finite"""
     from cuda_engine import nv
     raw = L.Raw(); ctl = torch.zeros(16, dtype=torch.int32, device="cuda"); d = DN.Dense(raw, ctl, slots=9, mmax=room, many=8); g = nv.Direct(); G = torch.Generator(device="cuda").manual_seed(3); bad = 0; R = [x for r in d.ring.values() for x in vars(r).values()]; init = [torch.randn(x.shape, device="cuda", generator=G) for x in R]
     names = "q k v rel sink x".split(); hidden = [d.E, d.H6, d.H12[2], d.H18, d.F[0], d.F[1], d.R, d.moe]
+    label = ["embedding"] + [f"{n} of layer {j}" for j in range(48) for n in names] + ["logits"] + [f"kept state {i}" for i in range(8)] + [f"ring {i}" for i in range(len(R))]
+    def first(a, b): i = next((i for i, (x, y) in enumerate(zip(a, b)) if not torch.equal(x, y)), None); return "" if i is None else f"{label[i]}, rows {(a[i] != b[i]).reshape(len(a[i]), -1).any(1).nonzero().flatten().tolist()[:12]}, largest difference {float((a[i] - b[i]).abs().max() / a[i].abs().max()):.1e} of the largest value"
     def run(m, rows, shared):
         """rows: [(chat, first row)] -> outputs of every chat after all 48 layers, logits, states"""
         [x.copy_(y) for x, y in zip(R, init)]; d.E.fill_(9); d.ids.zero_(); [d.ids[a:a + len(T[c])].copy_(T[c]) for c, a in rows]; out = {c: [] for c, _ in rows}; d.add_embed(g, m); used = max(a + len(T[c]) for c, a in rows)
@@ -117,6 +119,7 @@ def many(sizes=((17, 40, 100), (19, 18, 17, 33, 64, 20, 21, 32), (300, 210)), ro
             for i, (c, a) in enumerate(rows): n = len(T[c]); d.tok[a:a + n] = torch.stack([torch.full((n,), c), torch.arange(before[c], before[c] + n), torch.full((n,), a), torch.zeros(n)], 1).int().cuda(); d.last[i] = a + n - 1
             both, free = run(m, rows, dict(shared=True)); diff = {c: sum(not torch.equal(x, y) for x, y in zip(alone[c], both[c])) for c in alone}; touched = sum(not torch.equal(x, y[8]) for x, y in zip(free, init)); bad += sum(diff.values()) + touched
             print(f"prompts of {S}, order {order}, {m} rows: tensors that differ from the prompt alone, a chat: {diff} of {len(alone[0])}; states of a chat that was not in it changed: {touched}", flush=True)
+            [print(f"  first difference of chat {c}: {w}", flush=True) for c in alone if (w := first(alone[c], both[c]))]
     assert not bad
 def head(tol=1e-3):
     from cuda_engine import nv
@@ -137,7 +140,7 @@ def regs():
     from cuda_engine import nv
     d = DN.Dense.__new__(DN.Dense); d.mods = {}; torch.cuda.init()
     for m in (1, 2, 4, 8, 16): print(m, {k: d.resources(k, m) for k in ("attn_in", "attn_out", "head")})
-    print({k: d.resources(k, 1) for k in ("head_in", "big_mix", "big_down", "big_up", "big_done", "big_o", "prod_mma", "prod_fma", "big_post")})
+    print({k: d.resources(k, 1) for k in ("head_in", "big_mix", "big_down", "big_up", "big_done", "big_side", "big_o", "prod_low", "prod_int", "prod_fma", "big_post")})
 def speed(widths=(1, 2, 4, 8, 16), many=(512, 2048), n=60):
     from cuda_engine import nv
     raw = L.Raw(); ctl = torch.zeros(16, dtype=torch.int32, device="cuda"); d = DN.Dense(raw, ctl, mmax=max((16, *many)), slots=1); print(f"dense part on the GPU: {d.vram() / 1e6:.0f} MB"); [x.normal_() for x in (d.att, d.moe, d.E)]; loop = lambda f: [f(j) for j in range(48)]

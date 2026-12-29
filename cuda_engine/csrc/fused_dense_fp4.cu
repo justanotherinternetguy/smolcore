@@ -7,9 +7,22 @@
 // head_in  final norm and rotation for the head, one block a token. head: 1,564 blocks of 128 vocabulary rows, softcap, mask, best token or a draw.
 // attn_in and attn_out get their structs by value (dense.py: coop); the other kernels get pointers to the same structs.
 // Defines: PREFILL = 1: with the kernels for more than 16 tokens. WIDTH = M = tokens in the step (1, 2, 4, 8, 16). Tokens beyond ctl[1] cost time but change no state.
-// build: WIDTH=1
-// build: WIDTH=16
-// build: WIDTH=1 PREFILL=1
+// build: WIDTH=1 PREFILL=1 DIGITS=32 K4=10140.6544f K5=9914.18291f -fmad=false
+// build sm_120: WIDTH=1 PREFILL=1 DIGITS=32 K4=10140.6544f K5=9914.18291f --maxrregcount=80 -fmad=false
+// build sm_120: WIDTH=1 PREFILL=1 DIGITS=32 K4=10140.6544f K5=9914.18291f --maxrregcount=96 -fmad=false
+// build sm_120: WIDTH=1 PREFILL=1 DIGITS=32 K4=10140.6544f K5=9914.18291f --maxrregcount=168 -fmad=false
+// build sm_120: WIDTH=1 PREFILL=1 DIGITS=32 K4=10140.6544f K5=9914.18291f KV_ONLY=1 -fmad=false
+// build sm_120: WIDTH=1 PREFILL=1 DIGITS=32 K4=10140.6544f K5=9914.18291f KV_ONLY=1 --maxrregcount=168 -fmad=false
+// build sm_120: WIDTH=1 PREFILL=0 --maxrregcount=128
+// build sm_120: WIDTH=2 PREFILL=0 --maxrregcount=128
+// build sm_120: WIDTH=4 PREFILL=0 --maxrregcount=128
+// build sm_120: WIDTH=8 PREFILL=0 --maxrregcount=128
+// build sm_120: WIDTH=16 PREFILL=0 --maxrregcount=128
+// build sm_120: WIDTH=1 PREFILL=0 CARD_DRAW=1 --maxrregcount=128
+// build sm_120: WIDTH=2 PREFILL=0 CARD_DRAW=1 --maxrregcount=128
+// build sm_120: WIDTH=4 PREFILL=0 CARD_DRAW=1 --maxrregcount=128
+// build sm_120: WIDTH=8 PREFILL=0 CARD_DRAW=1 --maxrregcount=128
+// build sm_120: WIDTH=16 PREFILL=0 CARD_DRAW=1 --maxrregcount=128
 // Sources: see dense.cuh.
 #include "dense.cuh"
 static constexpr int M = WIDTH;
@@ -118,7 +131,12 @@ extern "C" __global__ void head_in(const Glue* gp, const Bufs* Bp, const Mat* ro
 // packed rows: tail (trellis r = 8, base table lut), 3 bit, 4 bit, each in blocks of 128, then up to 64 plain bf16 rows. ids [blocks x 128] = where a row's logit goes (token id, or place in a short list), -1 = padding.
 // Tail layout: words [block][piece][8 rows][lane] uint4: 2 bytes a row (2 steps = 8 weights a lane); more [block][piece][8 rows][2] uint2: the byte before lane 0 and before lane 4 * piece (first lane of a tile in pieces 2, 4, 6)
 struct Head { const uint4* tw; const uint2* tm; const half* ta; const u32* lut; const uint4* w3; const half* s3; const uint4* w4; const half* s4; const bf16* plain; const int* ids; i64 nt, n3, n4, np, V; };
-struct Draw { float* logits; u64* best; const u32* mask; const float4* how; const uint2* seed; i64 words; };   // how [m] = (1 / temperature, smallest logit allowed, -, -)
+#ifdef CARD_DRAW
+#define DRAWN(t) ((flags & 2) && D.how[t].x > 0)                              // rows at temperature 0 take the best token beside rows that are drawn
+#else
+#define DRAWN(t) (flags & 2)
+#endif
+struct Draw { float* logits; u64* best; const u32* mask; const float4* how; const uint2* seed; i64 words; };   // how [m] = (1 / temperature or 0 = the best token, smallest logit allowed, -, -)
 DEV u32 mix(u32 s) { s = (s ^ (s >> 8)) & 0xFFFF0000u; s *= 0x88B5u; s = (s ^ (s >> 7)) & 0xFFFF0000u; return s * 0xDB2Du; }   // engine/codebook.py; hash16_xm2, public domain
 template<int N> DEV void step(u32 win, const u32* lut, const float (&x)[8][N], int c0, float (&a)[N]) {
     const u32 p = mix(win), e = lut[((p >> 16) ^ (p >> 25)) & 1023u], s = (p >> 27) & 24u, r = __funnelshift_r(e, e, s);
@@ -154,7 +172,7 @@ extern "C" __global__ void head(const Head* Hp, const Bufs* Bp, const Draw* Dp) 
     }
     u64 top[M]; UNROLL for (int t = 0; t < M; t++) top[t] = 0;
     if (id >= 0) {
-        UNROLL for (int t = 0; t < M; t++) { float v = 30.f * tanhf(y[t] * al / 30.f); if ((flags & 1) && !((D.mask[t * D.words + (id >> 5)] >> (id & 31)) & 1)) v = -INF; if (!(flags & 4)) D.logits[t * H.V + id] = v; if (v > -INF) { if (flags & 2) v = v >= D.how[t].y ? v * D.how[t].x + gumbel(D.seed[t], id) : -INF; top[t] = rank_key(v, id); } }
+        UNROLL for (int t = 0; t < M; t++) { float v = 30.f * tanhf(y[t] * al / 30.f); if ((flags & 1) && !((D.mask[t * D.words + (id >> 5)] >> (id & 31)) & 1)) v = -INF; if (!(flags & 4)) D.logits[t * H.V + id] = v; if (v > -INF) { if (DRAWN(t)) v = v >= D.how[t].y ? v * D.how[t].x + gumbel(D.seed[t], id) : -INF; top[t] = rank_key(v, id); } }
     }
     UNROLL for (int t = 0; t < M; t++) { UNROLL for (int f = 16; f; f >>= 1) { const u64 o = __shfl_xor_sync(~0u, top[t], f); if (o > top[t]) top[t] = o; } if (lane() == 0 && top[t]) atomicMax(D.best + t, top[t]); }
 }

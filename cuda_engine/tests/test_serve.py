@@ -1,4 +1,4 @@
-"""test_serve.py : tests of api, fake, chat, grammar, radix_cache, scheduler, server on the CPU, without the model.   python -m cuda_engine.tests.test_serve [name ...]
+"""test_serve.py : tests of api, fake, chat, grammar, radix_cache, scheduler, server on the CPU, without the model.   python -m cuda_engine.tests.test_serve [with_card_draw] [name ...]
 Needs llguidance and jsonschema (checks the JSON independently). If the `fermion` package is installed, one more check runs its tokenizer as a separate program and compares what comes out; without it that check is skipped.
 One line a check; last line SERVE-TEST-OK, or exit 1."""
 import http.client, json, os, random, socket, subprocess, sys, tempfile, threading, time, traceback
@@ -7,7 +7,7 @@ from cuda_engine import serve
 from cuda_engine.engine import api, brake as BR, chat as C, fake, grammar as G, scheduler as S, server as W
 from cuda_engine.engine.radix_cache import RadixCache
 
-torch.set_num_threads(2); TOK = C.Tokenizer(C.find_files()); GR = G.Grammars(TOK); BAD = []
+torch.set_num_threads(2); TOK = C.Tokenizer(C.find_files()); GR = G.Grammars(TOK); BAD = []; CARD = False                                                # with_card_draw: every scheduler lets the engine choose the tokens
 M, TH, TX, END, CALL = C.MODEL, C.THINK, C.TEXT, C.END, C.CALL
 def check(name, ok, note=""): print(("ok   " if ok else "FAIL ") + name + (f"   {note}" if note != "" else ""), flush=True); ok or BAD.append(name)
 def enc(s):
@@ -203,14 +203,18 @@ def t_helpers():
     for what in ("open", "propose", "accept"):
         g = Bad(what, 3); e = fake.FakeEngine(); r, s = run(e, chats(), speculator=g); m = [x[-1][1] for x in r]
         check(f"helpers: a guesser that fails in {what}: no chat is lost, every text is the same, the others still get guesses", [key(x) for x in r] == want and all(x[-1][0] == "done" for x in r) and g.hit is not None and not e.seq and s.totals["right"] > 20 and s.totals["failed"] == 0)
-    topk, n = torch.Tensor.topk, [0]
+    topk, argmax, n = torch.Tensor.topk, torch.Tensor.argmax, [0]
     def few(x, k, *a, **q):
         n[0] += k == 1
         if k == 1 and n[0] in (5, 20): raise torch.cuda.OutOfMemoryError("topk: no room, on purpose")
         return topk(x, k, *a, **q)
-    torch.Tensor.topk = few
+    def one(x, *a, **q):                                                                     # the way of card_draw to the best tokens; no other place asks with keepdim
+        n[0] += "keepdim" in q
+        if "keepdim" in q and n[0] in (5, 20): raise torch.cuda.OutOfMemoryError("argmax: no room, on purpose")
+        return argmax(x, *a, **q)
+    torch.Tensor.topk, torch.Tensor.argmax = few, one
     try: e = fake.FakeEngine(); r, s = run(e, chats(), speculator=Bad("", 0))
-    finally: torch.Tensor.topk = topk
+    finally: torch.Tensor.topk, torch.Tensor.argmax = topk, argmax
     check("helpers: no memory for the list of best tokens: the step is done again, the same texts", [key(x) for x in r] == want and all(x[-1][0] == "done" for x in r) and n[0] > 20 and not e.seq)
     e = fake.FakeEngine(); free = e.free; n = [0]
     def once(h):
@@ -422,8 +426,51 @@ def braked(prompt, n, temp, top, seed, pen, scope, window=0, vocab=60):
     for i in range(n):
         y = x.numpy().copy()
         for w in set((prompt + new if scope == "all" else new)[-window:]): y[w] = y[w] / f(pen) if y[w] > 0 else y[w] * f(pen)
-        new.append(S.draw(torch.from_numpy(y)[None], [temp], [top], [S.random_at(seed, i)])[0]); x = e.step([(s, [new[-1]])])[0]
+        new.append(S.draw(torch.from_numpy(y)[None], [temp], [top], [S.random_at(seed, i)], {0: S.key_at(seed, i)} if CARD and pen == 1 and top == 1 and temp > 0 else None)[0]); x = e.step([(s, [new[-1]])])[0]
     return prompt + new
+class Asked(fake.FakeEngine):
+    """writes down what the scheduler wants to be drawn"""
+    def __init__(self, *a, **k): super().__init__(*a, **k); self.asked = []
+    def step(self, items, *a, draw=None, logits=True, **k): self.asked.append((draw, logits)); return super().step(items, *a, draw=draw, logits=logits, **k)
+class Best(Guesser):
+    """wants the best token of every row, as the recycling guesser does -> best {(chat, place): token}, for the places that became text"""
+    needs_top = 1
+    def __init__(self, *a, **k): super().__init__(*a, **k); self.best = {}
+    def accept(self, key, tokens, guessed, right, hidden=None, top=None, all_fed=None):
+        n = len(self.at[key]); super().accept(key, tokens, guessed, right, hidden, top, all_fed)
+        if all_fed: assert len(top) == len(all_fed); self.best |= {(key, n + i): int(top[i][0]) for i in range(1 + right)}
+def slow_noise(k, n):
+    """scheduler.noise by its definition: numpy's 32-bit whole numbers, x = (a + 1/2) / 2^32 rounded to fp32 (that rounding is part of it: near 1 it moves the noise by up to .002, at values below -2 that hardly ever win), logarithms in 64 bits"""
+    a = np.arange(n, dtype=np.uint32) * np.uint32(0x9E3779B1) ^ np.uint32(k & 0xFFFFFFFF); b = (k >> 32) + 0x7F4A7C15 & 0xFFFFFFFF
+    for _ in range(4): a = a + np.uint32(b); a ^= a >> np.uint32(16); a *= np.uint32(0x85EBCA6B); a ^= a >> np.uint32(13); a *= np.uint32(0xC2B2AE35); a ^= a >> np.uint32(16); b = b * 0x9E3779B1 + 0x1B873593 & 0xFFFFFFFF
+    x = (a.astype(np.float32) + np.float32(.5)) * np.float32(2.**-32); return -np.log(-np.log1p(-np.minimum(x.astype(np.float64), 1 - 2.**-24)))
+def t_card_draw():
+    """the engine chooses the tokens: Scheduler(card_draw=True)"""
+    a = torch.tensor([0, 2**32 - 129, 2**32 - 128, 2**32 - 1]); y = S.gumbel(a).tolist(); old = -torch.log(-torch.log1p(-(a.float() + .5) * 2.**-32))
+    check("noise: finite at both ends and in order; without the limit it would not be", all(np.isfinite(y)) and 22.7 < y[0] < 23 and -3.2 < y[3] <= y[2] <= y[1] < -2.7 and not bool(torch.isfinite(old).all()), [round(v, 3) for v in y])
+    g = torch.Generator().manual_seed(0); x = torch.randn(4, 200058, generator=g) * 2; best = x.argmax(-1).tolist(); K = [S.key_at(7, i) for i in range(16)]; far = max(float(np.abs(S.noise([k], 200058, "cpu")[0].numpy() - slow_noise(k, 200058)).max()) for k in K); check("noise: as by the definition", far < 1e-4, f"largest difference {far:.1e}")
+    J = [(t, k) for t in (1e-4, .2, .6, 1., 1.7) for k in K]; check("draw by noise: 80 settings as by the definition", [S.draw(x[:1], [t], [1.], [0], {0: k})[0] for t, k in J] == [int((x[0].numpy().astype(np.float64) / t + slow_noise(k, 200058)).argmax()) for t, k in J])
+    check("draw: rows of both ways in one call, each as alone", S.draw(x, [.8, .8, 0., .8], [1., .9, 1., 1.], [0, .3, 0, 0], {0: K[0], 3: K[1]}) == [S.draw(x[:1], [.8], [1.], [0], {0: K[0]})[0], S.draw(x[1:2], [.8], [.9], [.3])[0], best[2], S.draw(x[3:], [.8], [1.], [0], {0: K[1]})[0]])
+    z = torch.log(torch.tensor([[.5, .3, .15, .05]])); n = 20000; q = np.array([.5, .3, .15, .05]) ** .5; q /= q.sum(); f = np.bincount(S.draw(z.expand(n, 4), [2.] * n, [1.] * n, [0] * n, {i: S.key_at(2, i) for i in range(n)}), minlength=4) / n; check("draw by noise: 20,000 draws match softmax", abs(f - q).max() < .012, str(f.round(3)))
+    W = [dict(temperature=0.), dict(temperature=.6), dict(temperature=.8, top_p=.9), dict(temperature=.8, penalty=1.05), dict(temperature=0., penalty=1.3), dict(temperature=1., guide=1), dict(temperature=1.2), dict(temperature=.8, top_p=0.), dict(temperature=1e-9), dict(temperature=1., top_p=.95, penalty=1.1), dict(temperature=.8), dict(temperature=1.)]; FREE = [1, 6, 10, 11]; N = len(W)
+    F = GR.compile(G.build(answer=("json", SCHEMAS[2], False), think=False, start="text")); mk = lambda: [S.Chat(TOK.render([user(f"n{i}")], effort="none") if "guide" in w else words(50 + 10 * i, i), 60, seed=i, bare="guide" not in w, **{**w, **({"guide": F} if "guide" in w else {})}) for i, w in enumerate(W)]
+    def go(l, e=None, **k): _, s = run(e or Asked(), l, **{"parallel": N, "card_draw": True, **k}); return [c.known for c in l], s
+    off, _ = go(mk(), card_draw=False); on, _ = go(mk()); same = [i for i in range(N) if on[i] == off[i]]; check("card_draw: chats at temperature 0, with top_p, brake or grammar write what they write without it; free ones above 0 write something else", same == [i for i in range(N) if i not in FREE], same)
+    alone = [go([c])[0][0] for c in mk()]; g = Best(on, .8); l = mk(); b, s = go(l, parallel=4, speculator=g); check("card_draw: the same text alone, with 11 others, with 4, and with 3 and right and wrong guesses", on == alone == b == go(mk(), parallel=5)[0] and 0 < s.totals["right"] < s.totals["guessed"], f"{s.totals['right']} of {s.totals['guessed']} right")
+    e = fake.FakeEngine(); want = {}
+    for c in l:
+        q = e.new(); e.prefill(q, c.prompt)
+        for i in range(len(c.prompt), len(c.known) - 1): want[c.id, i + 1] = int(e.step([(q, [c.known[i]])])[0].argmax())
+    check("card_draw: the guesser gets the best token of every row, not the drawn one", len(g.best) > 300 and all(want[k] == v for k, v in g.best.items()), f"{len(g.best)} rows"); g = Best([], 0); c = S.Chat(words(40), 30, bare=True); e = Asked(); go([c], e, speculator=g); check("card_draw: at temperature 0 the engine's token is that best token, without logits", not any(l for _, l in e.asked) and [g.best[c.id, i] for i in range(41, 69)] == c.known[41:69])
+    mk1 = lambda **k: S.Chat(words(40), 30, temperature=.8, seed=3, bare=True, **k); e = Asked(); go([mk1()], e); check("card_draw: a free chat needs no logits, and token number p gets the key of (seed, p)", not any(l for _, l in e.asked) and [d for d, _ in e.asked] == [[(.8, S.key_at(3, p))] for p in range(1, 30)])
+    e = Asked(); go([mk1(top_p=.9)], e); check("card_draw: with top_p the logits are asked for and the engine draws nothing", all(l and d == [(0., 0)] for d, l in e.asked)); e = Asked(); go([mk1()], e, card_draw=False); check("without the option the engine is asked for logits only", all(d is None and l for d, l in e.asked))
+    def tight(cls=S.Scheduler):
+        l = [S.Chat(words(100, i), 200, temperature=1.0, seed=i, bare=True) for i in range(4)]; s = cls(fake.FakeEngine(ring_bytes=100, token_bytes=1, kv_limit=1000), TOK, card_draw=True); s._expected = lambda c: 200; s.start(); [s.submit(c) for c in l]; [result(c) for c in l]; s.close(); return [c.known for c in l], s.totals["set_aside"]
+    class Turns(S.Scheduler):
+        def _noisy(self, c): return super()._noisy(c) and not c.n["set_aside"]                 # fault put in on purpose: another way of drawing after a break
+    free = [S.Chat(words(100, i), 200, temperature=1.0, seed=i, bare=True) for i in range(4)]; free, _ = go(free); (t, n), (u, m) = tight(), tight(Turns); check("card_draw: chats that are set aside keep their text; a way of drawing that changes there is noticed", t == free and n > 0 and m > 0 and u != free, f"{n} times")
+
+
 def t_brake():
     J = [(p, sc, t, tp, w) for w, (p, sc, t, tp) in zip([0, 1, 2, 3, 5, 9, 17, 30, 50, 0, 1, 4, 7, 12, 20, 40, 0, 256], [(p, sc, t, tp) for p in (1.05, 1.3, 2.) for sc in ("all", "answer") for t, tp in ((0, 1.), (.6, 1.), (.6, .9))])] + [(1., "all", 0, 1., 0), (1., "answer", .6, .9, 9)]; P = [[w % 60 for w in words(5 + 2 * i, i)] for i in range(len(J))]; mk = lambda: [S.Chat(q, 80, temperature=t, top_p=tp, seed=i, bare=True, penalty=p, scope=sc, window=w) for i, (q, (p, sc, t, tp, w)) in enumerate(zip(P, J))]
     new = lambda **k: fake.FakeEngine(vocab=60, **k); known = lambda l: [c.known for c in l]; slow = [braked(q, 80, t, tp, i, p, sc, w) for i, (q, (p, sc, t, tp, w)) in enumerate(zip(P, J))]; off = mk(); [setattr(c, "penalty", 1.) for c in off]; run(new(), off); n = sum(a != b for a, b in zip(known(off), slow)); check("brake: it changes the text of 18 chats, and not that of the 2 without it", n >= 12 and known(off)[-2:] == slow[-2:], f"{n} changed")
@@ -529,17 +576,17 @@ def t_long_same():
 class NeedsStates(Guesser):
     """like the neural helper: refuses to work without the states of the prompt's last tokens, and checks that every row belongs to the token it should (a FakeEngine state is a number made from all tokens up to there)"""
     needs_hidden = True; window = 300
-    def __init__(self, *a, **k): super().__init__(*a, **k); self.opened = []; self.start = {}; self.rows = 0
+    def __init__(self, *a, **k): super().__init__(*a, **k); self.opened = []; self.born = {}; self.rows = 0
     def _same(self, tokens, end, hidden):
         h = [0]
         for t in tokens[:end]: h.append(fake.mix(h[-1] ^ fake.mix(t + 1)))
         want = torch.stack([fake.state(x, hidden.shape[1:]) for x in h[end + 1 - len(hidden):end + 1]]); assert torch.equal(hidden.half().cpu(), want.half()), "states of other tokens"; self.rows += len(hidden)
     def open(self, key, tokens, hidden=None):
-        assert hidden is not None and len(hidden) == min(self.window, len(tokens)), f"{None if hidden is None else len(hidden)} states for a prompt of {len(tokens)} tokens"; super().open(key, tokens); self._same(tokens, len(tokens), hidden); self.opened.append(len(tokens)); self.start[key] = len(tokens)
+        assert hidden is not None and len(hidden) == min(self.window, len(tokens)), f"{None if hidden is None else len(hidden)} states for a prompt of {len(tokens)} tokens"; super().open(key, tokens); self._same(tokens, len(tokens), hidden); self.opened.append(len(tokens)); self.born[key] = len(tokens)
     def accept(self, key, tokens, guessed, right, hidden=None, top=None, all_fed=None):
         n = len(self.at[key])                                                                 # the last of these n tokens had not been fed yet
-        if hidden is None: assert n == self.start.pop(key, None) and len(tokens) == 1 and not guessed, "no states"                       # only the first drawn token comes without
-        else: assert hidden is not None and len(hidden) == len(tokens) and key not in self.start, "states and new tokens do not match"; self._same(self.at[key] + list(tokens), n - 1 + len(hidden), hidden)
+        if hidden is None: assert n == self.born.pop(key, None) and len(tokens) == 1 and not guessed, "no states"                       # only the first drawn token comes without
+        else: assert hidden is not None and len(hidden) == len(tokens) and key not in self.born, "states and new tokens do not match"; self._same(self.at[key] + list(tokens), n - 1 + len(hidden), hidden)
         self.at[key] += tokens; assert tokens and right <= guessed
 
 
@@ -566,10 +613,10 @@ class Breaks(NeedsStates):
     def _alone(self): n = sum(c.state == "writing" for c in self.s.active); assert n <= self.limit, f"called while {n} chats write"; self.calls += 1
     def width(self, chats): assert chats <= self.limit; return super().width(chats)
     def open(self, key, tokens, hidden=None): self._alone(); super().open(key, tokens, hidden)
-    def propose(self, key, k, guide=None): self._alone(); assert key in self.at and key not in self.start and not self.debt(key), "asked before it was told everything"; return super().propose(key, k, guide)
+    def propose(self, key, k, guide=None): self._alone(); assert key in self.at and key not in self.born and not self.debt(key), "asked before it was told everything"; return super().propose(key, k, guide)
     def debt(self, key): return next(c for c in self.s.active if c.id == key).known[len(self.at[key]):]
     def accept(self, key, tokens, guessed, right, hidden=None, top=None, all_fed=None):
-        if hidden is None and key not in self.start:                                          # the old part of a long break: at least a window of newer tokens must follow
+        if hidden is None and key not in self.born:                                          # the old part of a long break: at least a window of newer tokens must follow
             assert not guessed and len(self.debt(key)) == len(tokens) + self.window, "tokens without states"; self.at[key] += tokens; self.late.append(len(tokens)); return
         if len(tokens) > 1 and all_fed is None: self.late.append(len(tokens))
         super().accept(key, tokens, guessed, right, hidden, top, all_fed); assert not self.debt(key)
@@ -583,6 +630,156 @@ def drive(s, plan):
         if not (s.active or s.waiting): assert not plan or plan[0][0](), "nothing left that could make the next condition true"; continue
         s.tick()
     s.pool.shutdown()
+
+
+class Offers(Guesser):
+    """the calls of Spec for one plan: start / line / more / take. Guesses for text i are right with chance good(i), and line() says so"""
+    needs_hidden = False; needs_top = 0; budget = 0; window = 64
+    def __init__(self, truth, good=None): super().__init__(truth); from cuda_engine.engine.speculator import StepCost; self.p = good; self.cost = StepCost({1: 7.2, 2: 8.9, 4: 11.6, 8: 16.7, 16: 28.}, draft=(.19, .483)); self.o = {}; self.taken = []; self.broken = None
+    def width(self, chats): return max(0, 16 // chats - 1)
+    def start(self, key, k, guide=None):
+        n = len(self.at[key]); i = next(i for i, t in enumerate(self.truth) if t[:n] == self.at[key]); assert key not in self.o and 1 <= k <= 7
+        if i == self.broken: raise RuntimeError("broken on purpose")
+        self.good = self.p(i); self.o[key] = [self.propose(key, k), 0, self.good]
+    def line(self, key): g, n, p = self.o[key]; return [p] * len(g), n, (.673, .483)
+    def more(self, key): o = self.o[key]; ok = o[1] < len(o[0]); o[1] += ok; return ok
+    def take(self, key, n): g, m, _ = self.o.pop(key); assert 0 <= n <= m; self.taken.append((n, m)); return g[:n]
+    def accept(self, key, *a, **k): assert key not in self.o; super().accept(key, *a, **k)
+
+
+def t_together():
+    """one plan of guesses for all chats: the text is the same with the switch on and off, the rows are those that the engine is good at, and nobody pays for the others. Launches are packed as in the real engine; its times are made up (StepCost of Offers)"""
+    Model = real()[0].Model
+    P = [[t % 1900 + 3 for t in words(n, n)] for n in (130, 40, 300, 45, 90, 77, 31, 64)]; N = 160
+    keep = S.GAIN; S.GAIN = {**keep, 5: .05, 6: .05, 7: .05, 8: .05}                          # so that 5 to 8 chats are caught up with here: the plan itself has to be right for them too
+    try: _together(Model, P, N)
+    finally: S.GAIN = keep
+
+
+def _together(Model, P, N):
+    def go(n, temp, sp=None, **k):
+        """-> chats, scheduler, rows of every step, ms that every chat waited while all were writing, and its tokens in that time"""
+        e = fake.FakeEngine(vocab=2000, hidden_size=8); e._groups = lambda items: Model._groups(e, items); rows = []; wait = [[0., 0] for _ in range(n)]; step = e.step; V = Offers([]).cost.table(0)
+        def spy(items, *a, **k): rows.append([len(t) for _, t in items]); return step(items, *a, **k)
+        e.step = spy; c = [S.Chat(p, N, temperature=temp, seed=i, bare=True) for i, p in enumerate(P[:n])]; s = S.Scheduler(e, TOK, sp, GR, guess_chats=1, **k); real = s._step
+        def timed(chats):
+            made = [x.made for x in c]; m = len(sp.taken) if sp else 0; real(chats); ms = sum(V[w] for *_, w in e._groups([(0, range(r)) for r in rows[-1]])) + S.EXTRA * (len(chats) - 1) + sum(.19 + .483 * y for _, y in (sp.taken[m:] if sp else ()) if y)
+            if len(chats) == n: [(w.__setitem__(0, w[0] + ms), w.__setitem__(1, w[1] + x.made - o)) for w, x, o in zip(wait, c, made)]
+        s._step = timed; s.start(); [s.submit(x) for x in c]; [result(x) for x in c]; s.close(); return c, s, rows, [a / b for a, b in wait]
+    for n in (2, 3, 4, 8):
+        e = fake.FakeEngine(vocab=2000, hidden_size=8); e._groups = lambda items: Model._groups(e, items); W, ms = S.Scheduler(e, TOK, Offers([]), guess_together=8)._splits(n)
+        check(f"together: {n} chats: every split has at most 16 rows, the one without guesses comes first and is the cheapest", max(sum(S.ROWS[i] for i in w) for w in W) <= 16 and not W[0].any() and ms[0] == ms.min(), f"{len(W)} splits")
+        for temp in (0., .8):
+            c, _, _, off = go(n, temp); truth = [x.known for x in c]
+            for name, good in (("good", lambda i: .85), ("bad", lambda i: .3), ("one bad", lambda i: .2 if i == 0 else .9)):
+                g = Offers(truth, good); c, s, rows, on = go(n, temp, g, guess_together=8); full = [r for r in rows if len(r) == n]; wide = sum(max(r) > 1 for r in full) / len(full); worst = max(a / b for a, b in zip(on, off)); T = s.totals; head = f"together: {n} chats, temperature {temp}, {name} guesses: "
+                check(head + "the same text", [x.known for x in c] == truth and not any(x.mute for x in c) and T["failed"] == 0 and not g.o, f"{len(rows)} steps, guesses in {wide:.0%} of those with all chats, {T['right']} of {T['guessed']} right")
+                check(head + "at most 16 rows; good ones are used, bad ones hardly ever", all(sum(r) <= 16 for r in rows) and (wide > .5 if name == "good" and n < 8 else wide < .1 if name == "bad" else True))
+                check(head + "no chat waits more than 10 % longer for a token", worst <= 1.1, f"ms a token against no guesses, chat by chat: {[round(a / b, 2) for a, b in zip(on, off)]}")
+    g = Offers(truth, lambda i: .85); g.broken = 1; c, s, *_ = go(3, .8, g, guess_together=8); check("together: a guesser that fails for one chat: this chat goes on without guesses, the text is right", [x.known for x in c] == truth[:3] and [x.mute for x in c] == [False, True, False] and s.totals["failed"] == 0)
+    f = GR.compile(G.build(answer=("json", SCHEMAS[2], False), think=False, start="text")); mk = lambda: [S.Chat(TOK.render([user(f"n{i}")], effort="none"), 70, temperature=1.0, seed=i, guide=f if i % 2 else None, closes=bool(i % 2)) for i in range(4)]; a = mk(); run(fake.FakeEngine(), a); b = mk()
+    g = Offers([x.known for x in a], lambda i: .85); _, s = run(fake.FakeEngine(), b, speculator=g, guess_chats=1, guess_together=8); check("together: two chats with a grammar beside two without: the same text, guesses are used", [x.known for x in a] == [x.known for x in b] and s.totals["right"] > 20 and not any(x.mute for x in b), f"{s.totals['right']} of {s.totals['guessed']} right")
+    mk = lambda: [S.Chat(words(100, i), 200, temperature=1.0, seed=i, bare=True) for i in range(4)]; a = mk(); run(fake.FakeEngine(ring_bytes=100, token_bytes=1), a); b = mk(); g = Offers([x.known for x in a], lambda i: .85)
+    _, s = run(fake.FakeEngine(ring_bytes=100, token_bytes=1, kv_limit=1000), b, speculator=g, guess_chats=1, guess_together=8); check("together: too little memory for four chats: they wait for each other, the same text", [x.known for x in a] == [x.known for x in b] and s.totals["failed"] == 0 and s.totals["right"] > 20, f"{s.totals['right']} right")
+    b = mk(); g = Offers([x.known for x in a], lambda i: .85); s = S.Scheduler(fake.FakeEngine(ring_bytes=100, token_bytes=1), TOK, g, guess_chats=1, guess_together=8); g.s = s; plan = [(lambda: True, lambda: [s.submit(x) for x in b[:3]]), (lambda: b[0].made >= 40, lambda: s.cancel(b[1])), (lambda: b[0].made >= 60, lambda: s.submit(b[3]))]
+    drive(s, plan); check("together: one chat is cancelled, another one comes later: the same text for the rest", all(b[i].known == a[i].known for i in (0, 2, 3)) and b[1].made < 200 and not g.o and s.totals["failed"] == 0)
+
+
+class OnePass(Offers):
+    """a guesser that also makes exactly one guess for each of several chats at once, as the helper's shared pass does"""
+    one_pass = True
+    def __init__(self, truth, good=None): super().__init__(truth, good); self.calls = []; self.fail = 0
+    def once(self, keys):
+        self.calls.append(tuple(keys)); assert 0 < len(keys) == len(set(keys)) <= 8
+        if len(self.calls) == self.fail: raise RuntimeError("broken on purpose")
+        out = []
+        for k in keys: n = len(self.at[k]); self.good = self.p(next(i for i, t in enumerate(self.truth) if t[:n] == self.at[k])); out.append(self.propose(k, 1))
+        return out
+
+
+def t_shared():
+    """--guess-shared: every chat gets exactly one guess from one pass; the text never changes"""
+    P = [[t % 1900 + 3 for t in words(n, n)] for n in (130, 40, 300, 45, 90, 77, 31, 64)]
+    def go(n, temp, sp=None, new=90, **k):
+        e = fake.FakeEngine(vocab=2000, hidden_size=8); rows = []; step = e.step
+        def spy(items, *a, **k): rows.append([len(t) for _, t in items]); return step(items, *a, **k)
+        e.step = spy; c = [S.Chat(p, x, temperature=temp, seed=i, bare=True) for i, (p, x) in enumerate(zip(P[:n], new if isinstance(new, list) else [new] * n))]; s = S.Scheduler(e, TOK, sp, GR, guess_chats=1, **k)
+        with s.cv: s.start(); [s.submit(x) for x in c]
+        [result(x) for x in c]; s.close(); assert s.totals["failed"] == 0; return c, s, rows
+    for n in (2, 3, 4, 8):
+        for temp in (0., .8):
+            new = [90] * 4 + [40] * 4 if n == 8 else 90; truth = [x.known for x in go(n, temp, new=new)[0]]
+            for good in (.85, .2):
+                g = OnePass(truth, lambda i: good); c, s, rows = go(n, temp, g, new=new, guess_shared=4); T = s.totals; full = [r for r in rows if len(r) == n]
+                check(f"shared: {n} chats, temperature {temp}, guesses right to {good:.0%}: the same text", [x.known for x in c] == truth and not any(x.mute for x in c), f"{T['right']} of {T['guessed']} right")
+                check(f"shared: {n} chats, temperature {temp}, guesses right to {good:.0%}: " + ("all of them write: nothing is guessed" if n == 8 else "every chat has exactly one guess in every step in which all write"), all(set(r) == {1} for r in full) if n == 8 else sum(set(r) == {2} for r in full) >= len(full) - n and len(full) > 30 and T["right"] > 0, f"{len(full)} steps")
+                check(f"shared: {n} chats, temperature {temp}, guesses right to {good:.0%}: never more than 4 in a pass", g.calls and max(map(len, g.calls)) <= 4, len(g.calls))
+    truth = [x.known for x in go(4, .8)[0]]; g = OnePass(truth, lambda i: .85); g.fail = 9; c, s, _ = go(4, .8, g, guess_shared=4); check("shared: a pass that fails: the chats go on without guesses, the text is right", [x.known for x in c] == truth and all(x.mute for x in c) and len(g.calls) == 9)
+    new = [90, 90, 90, 3]; truth = [x.known for x in go(4, .8, new=new)[0]]; g = OnePass(truth, lambda i: .85); c, s, _ = go(4, .8, g, new=new, guess_shared=4); check("shared: a chat that is almost done is not caught up with", [x.known for x in c] == truth and not any(c[3].id in k for k in g.calls) and s.totals["right"] > 0)
+    truth = [x.known for x in go(4, .8)[0]]; g = OnePass(truth, lambda i: .85); c, s, _ = go(4, .8, g); check("shared: off by default: no pass at all", not g.calls and [x.known for x in c] == truth); g = OnePass(truth, lambda i: .85); g.one_pass = False; c, s, _ = go(4, .8, g, guess_shared=4); check("shared: a guesser that cannot do it is not asked", not g.calls and [x.known for x in c] == truth)
+    g = OnePass(truth, lambda i: .85); c, s, _ = go(4, .8, g, new=[90, 90, 60, 60], guess_shared=4, guess_together=2); check("shared: with --guess-together 2 beside it: 3 and 4 chats share a pass, 2 have the plan", [x.known[:len(p) + m] for x, p, m in zip(c, P, [90, 90, 60, 60])] == [t[:len(p) + m] for t, p, m in zip(truth, P, [90, 90, 60, 60])] and {len(k) for k in g.calls} <= {3, 4, 1} and len(g.calls) > 20 and len(g.taken) > 5, f"{len(g.calls)} passes, {len(g.taken)} plans")
+    f = GR.compile(G.build(answer=("json", SCHEMAS[2], False), think=False, start="text")); mk = lambda: [S.Chat(TOK.render([user(f"n{i}")], effort="none"), 70, temperature=1.0, seed=i, guide=f if i % 2 else None, closes=bool(i % 2)) for i in range(4)]; a = mk(); run(fake.FakeEngine(), a); b = mk(); g = OnePass([x.known for x in a], lambda i: .85)
+    _, s = run(fake.FakeEngine(), b, speculator=g, guess_chats=1, guess_shared=4); check("shared: two chats with a grammar beside two without: the same text, only the free ones are in a pass", [x.known for x in a] == [x.known for x in b] and g.calls and all(k in (b[0].id, b[2].id) for q in g.calls for k in q) and not any(x.mute for x in b), f"{s.totals['right']} of {s.totals['guessed']} right")
+    from cuda_engine.engine import speculator as SP                                          # Spec.once: one guess a chat reaches the record, also where the helper has none
+    class Net:
+        mode = "ar"
+        def guess_all(self, chats): return [(7, .5), None][:len(chats)] if chats[0].x else [None] * len(chats)
+    net = Net()
+    class Seat:
+        h = net
+        def __init__(self, x): self.x = x; self.fed = []
+        def begin(self, *a): pass
+        def feed(self, t, hidden, at): self.fed += t
+    q = SP.Spec(lambda: SP.Both(SP.SuffixGuesser(2000), SP.DraftGuesser(Seat(1))), SP.StepCost({1: 7.2, 2: 8.9, 4: 11.6, 8: 16.7, 16: 28.}, draft=(.19, .483)), needs_hidden=True); [q.open(k, [1, 2, 3]) for k in "ab"]; saw = []; [setattr(q.w[k][0], "saw", lambda *a, k=k: saw.append((k, *a))) for k in "ab"]
+    got = q.once(["a", "b"]); [q.accept(k, [7], len(x), len(x)) for k, x in zip("ab", got)]; check("shared: Spec.once gives one guess or none for every chat, and the text teaches its record", got == [[7], []] and saw == [("a", "helper", [.5], [True])], saw)
+
+
+class Late(Offers, NeedsStates):
+    """Offers that also checks the states it is given, and remembers who was opened and who was asked for guesses"""
+    needs_hidden = True; window = 100
+    def __init__(self, truth, good): super().__init__(truth, good); self.asked, self.late = set(), []
+    def start(self, key, k, guide=None): assert key not in self.born; self.asked.add(key); return super().start(key, k, guide)
+    def propose(self, key, k, guide=None): self.asked.add(key); return super().propose(key, k, guide)
+    def accept(self, key, tokens, guessed, right, hidden=None, top=None, all_fed=None):
+        if hidden is None and key not in self.born: assert not guessed; self.at[key] += tokens; self.late.append(len(tokens)); return      # older than the window
+        if len(tokens) > 1 and all_fed is None: self.late.append(len(tokens))
+        super().accept(key, tokens, guessed, right, hidden, top, all_fed)
+
+
+def t_gather():
+    """who is worth catching up with (Scheduler._gather): long chats are, chats that are almost done are not, and those lose neither text nor states. The numbers GAIN and CATCH are fixed here, so that a new measurement does not change what is tested"""
+    keep = S.GAIN, S.CATCH; S.GAIN, S.CATCH = {1: .45, 2: .109, 3: .085, 4: .063}, (0., .35)
+    try:
+        def go(P, N, plan=None, temp=.8, guess=4, snaps=0):
+            mk = lambda: [S.Chat([t % 1900 + 3 for t in words(p, p + i)], n, temperature=temp, seed=i, bare=True) for i, (p, n) in enumerate(zip(P, N))]; out = []; truth = mk(); run(fake.FakeEngine(vocab=2000, hidden_size=8), truth); truth = [x.known for x in truth]
+            for on in (0, guess):
+                c = mk(); g = Late(truth, lambda i: .85) if on else None; s = S.Scheduler(fake.FakeEngine(vocab=2000, hidden_size=8), TOK, g, snapshots=snaps, guess_chats=1, guess_together=on)
+                drive(s, plan(s, c) if plan else [(lambda: True, lambda: [s.submit(x) for x in c])]); out.append((c, g, s))
+            (b, g, s) = out[1]; same = all(x.known == t[:len(x.known)] and (x.cancelled or x.known == t) for c, *_ in out for x, t in zip(c, truth)); return same and s.totals["failed"] == 0 and not any(x.mute for x in b) and not g.o, b, g, s
+        for snaps in (0, 64):
+            ok, c, g, s = go([130, 90, 60, 77], [300, 5, 200, 4], snaps=snaps); check(f"gather: {snaps} snapshots: two long and two short chats: only the long ones are caught up, once each, the same text", ok and g.asked == {c[0].id, c[2].id} and sorted(g.opened) == [60, 130] and s.totals["right"] > 100, f"{s.totals['right']} of {s.totals['guessed']} right, opened {g.opened}")
+            ok, c, g, s = go([130, 90, 60, 77], [4] * 4, snaps=snaps); check(f"gather: {snaps} snapshots: four chats of 4 tokens: nobody is caught up, the same text", ok and not g.opened and not g.asked)
+            ok, c, g, s = go([130, 90, 60, 77, 45, 101, 88, 52], [70, 71, 72, 73, 74, 75, 76, 77], snaps=snaps); check(f"gather: {snaps} snapshots: eight chats that end together: nobody is caught up", ok and not g.opened)
+            ok, c, g, s = go([130, 90, 60, 77, 45, 101], [40, 40, 300, 41, 260, 39], snaps=snaps); check(f"gather: {snaps} snapshots: six chats, two of them long: these two are caught up when the others are done", ok and len(g.opened) == 2 and g.asked == {c[2].id, c[4].id}, g.opened)
+            def later(s, c): return [(lambda: True, lambda: s.submit(c[0])), (lambda: c[0].made >= 30, lambda: s.submit(c[1])), (lambda: c[1].made >= 5, lambda: s.cancel(c[0]))]
+            S.CATCH = 30., 0.; ok, c, g, s = go([90, 1000], [300, 40], later, snaps=snaps); S.CATCH = 0., .35; check(f"gather: {snaps} snapshots: a chat that was left out beside one with guesses is caught up when it is alone, with the right states", ok and c[0].cancelled and g.opened[0] == 90 and len(g.opened) == 2 and g.opened[1] == 1004 and g.asked == {c[0].id, c[1].id}, g.opened)
+            def pause(s, c): return [(lambda: True, lambda: s.submit(c[0])), (lambda: c[0].made >= 30, lambda: [s.submit(x) for x in c[1:]])]
+            ok, c, g, s = go([90, 40, 50, 60, 70], [400, 150, 150, 150, 150], pause, snaps=snaps); check(f"gather: {snaps} snapshots: after a break longer than the window the first chat goes on with its record", ok and g.opened.count(90) == 1 and g.window in g.late, f"opened {g.opened}, later {g.late}")
+    finally: S.GAIN, S.CATCH = keep
+
+
+def t_soon():
+    """chats that are read or wait count as writing (Scheduler._soon): the helper does not catch up with a chat for the few steps until the others write too"""
+    P = [[t % 1900 + 3 for t in words(n, n)] for n in (130, 90, 60, 77, 45, 101, 88, 52)]; N = [120, 40, 200, 41, 180, 39, 38, 42]; mk = lambda: [S.Chat(p, n, temperature=.8, seed=i, bare=True) for i, (p, n) in enumerate(zip(P, N))]; truth = mk(); run(fake.FakeEngine(vocab=2000, hidden_size=8), truth); truth = [x.known for x in truth]
+    class Alone(S.Scheduler):
+        def _soon(self): return sum(c.state == "writing" for c in self.active)               # the rule before 27 Dec 2026
+    def go(cls, l=8, **k):
+        g = Late(truth, lambda i: .85); e = fake.FakeEngine(vocab=2000, hidden_size=8); e.mixed = (); s = cls(e, TOK, g, snapshots=0, guess_chats=1, guess_together=4, **k); c = mk()[:l]; early = []; real_ = s._catch
+        def spy(x): sum(y.state == "writing" for y in s.active) > 1 and not any(y.state == "done" for y in c) and early.append(x.id); return real_(x)
+        s._catch = spy; drive(s, [(lambda: True, lambda: [s.submit(x) for x in c])]); return [x.known for x in c] == truth[:l] and s.totals["failed"] == 0 and not any(x.mute for x in c), early, g, s
+    ok, early, g, s = go(S.Scheduler); bad = go(Alone); check("soon: eight prompts that arrive together: the helper catches up with nobody while several write and the others are still to come; the old rule does", ok and not early and bad[0] and len(bad[1]) > 0, f"old rule: {len(bad[1])} too early")
+    check("soon: the long chats are caught up with once the short ones are done", len(g.opened) >= 3 and s.totals["right"] > 50, f"opened {g.opened}, {s.totals['right']} right"); ok, early, g, s = go(S.Scheduler, 4); check("soon: four chats guess together from the start", ok and len(early) > 0, f"{len(early)} caught up at the start")
+    ok, early, g, s = go(S.Scheduler, parallel=4); check("soon: with four places the chats that wait without a place do not count", ok and len(early) > 0, f"{len(early)}")
 
 
 def t_break():
@@ -663,6 +860,109 @@ def t_order():
             drive(s, [(lambda: True, lambda: [s.submit(x) for x in w]), (lambda: w[0].made > 20, lambda: (at.update(a=Clock.now, n=w[0].made), s.submit(long))), (lambda: long.made > 0, lambda: at.update(b=Clock.now, m=w[0].made))])
             read = sum(.02 + 4e-4 * n for n in pieces(e) if n > 40); got = (at["b"] - at["a"] - read) / read; check(f"order: share {share}: the writing chats get this part of the reading time", abs(got - share) < .1, f"{got:.2f}; {at['m'] - at['n']} tokens each while {at['b'] - at['a']:.1f} s passed")
     finally: S.time = old
+
+
+def t_look():
+    """a prompt read while nobody writes: after every launch of 512 tokens the scheduler looks for new chats (look=512), instead of every 2,048 (look=2048, released-4). The launches, the text and the states for the guesser stay the same"""
+    base = [t % 1900 + 3 for t in words(9000, 4)]
+    def go(look, prompts, snaps, guesser=None, wide=0, places=8):
+        """one chat after the other -> texts, where the launches of every chat ended, scheduler"""
+        e = fake.FakeEngine(vocab=2000, hidden_size=8, max_ctx=20000); e.wide = wide; ends = []; read = e._read; e._read = lambda q, t, *a: (read(q, t, *a), ends[-1].append(len(q["t"])))[0]; s = S.Scheduler(e, TOK, guesser, parallel=places, snapshots=snaps, look=look); out = []; step = e.step; quiet = [0]
+        def still(items, **k): ends.append([]); r = step(items, **k); ends.pop(); return r                                       # the tokens of steps are not launches of a prompt
+        e.step = still; own = s.tick
+        for i, p in enumerate(prompts): ends.append([]); c = S.Chat(p, 12, temperature=.8, seed=i, bare=True); s.submit(c); [own() for _ in iter(lambda: c.state != "done", False)]; out.append(c)
+        s.pool.shutdown(); return out, ends, s
+    P = [base[:n] for n in (300, 512, 513, 2048, 2060, 5000)] + [base[:5000] + base[7000:8200], base[:2100] + base[8000:8700], base[:5000] + base[7000:8200] + base[100:900]]
+    for snaps in (0, 64):
+        a, A, _ = go(2048, P, snaps); b, B, s = go(512, P, snaps); g = NeedsStates([c.known for c in a]); d, D, t = go(512, P, snaps, g)
+        check(f"look: {snaps} snapshots: the launches end at the same places, also behind a remembered text", A == B == D and all(y - x <= 512 for e in B for x, y in zip(e, e[1:])) and (not snaps or sum(c.n["cached"] > 0 for c in b) >= 3), [e[:3] + e[-2:] for e in B])
+        check(f"look: {snaps} snapshots: the same text, and the guesser gets the right states", [c.known for c in a] == [c.known for c in b] == [c.known for c in d] and [c.n["cached"] for c in a] == [c.n["cached"] for c in b] and not any(c.mute for c in d) and t.totals["right"] > 0 and s.totals["failed"] == 0)
+    for snaps in (0, 64):
+        b, B, s = go(512, P, snaps); x, X, _ = go(512, P, snaps, wide=2048); check(f"wide: {snaps} snapshots: with more than one place the launches stay at 512", X == B and [c.known for c in x] == [c.known for c in b])
+        for w in (1024, 2048):
+            a, A, s = go(512, P, snaps, wide=w, places=1); g = NeedsStates([c.known for c in b]); d, D, t = go(512, P, snaps, g, w, 1); gaps = [{q - p for p, q in zip([0 if not c.n["cached"] else c.n["cached"], *e], e) if q > p} for c, e in zip(a, A)]; most = max(map(max, gaps))
+            check(f"wide: one place, launches of {w}, {snaps} snapshots: some of the cuts of 512 are left out, none is new", A == D and all(set(p) <= set(q) for p, q in zip(A, B)) and most == w and A != B and all(z <= 512 or z in (1024, 2048) for z in set().union(*gaps)), [e[:4] for e in A])
+            check(f"wide: one place, launches of {w}, {snaps} snapshots: the same text, as much remembered, the guesser gets the right states", [c.known for c in a] == [c.known for c in b] == [c.known for c in d] and [c.n["cached"] for c in a] == [c.n["cached"] for c in b] and not any(c.mute for c in d) and t.totals["right"] > 0 and s.totals["failed"] == 0)
+    for w, stop in ((0, 512), (1024, 1024), (2048, 2048)):
+        e = fake.FakeEngine(vocab=2000, hidden_size=8, max_ctx=20000); e.wide = w; s = S.Scheduler(e, TOK, parallel=1, snapshots=0); c, q = S.Chat(base[:8192], 5, bare=True), S.Chat(base[:60], 5, bare=True); pre = e.prefill
+        def once(h, t, **k): c.cancelled or (s.cancel(c), s.submit(q)); return pre(h, t, **k)
+        e.prefill = once; s.submit(c); drive(s, []); check(f"wide: one place, launches of {max(w, 512)}: a cancelled chat stops after one launch, the next one is served", e.pre == stop + 60 and q.state == "done" and q.made == 5, e.pre)
+    old = S.time; S.time = Clock()
+    try:
+        out = {}
+        for look in (2048, 512):
+            late = []; whole = []
+            for wait in [.5 + .1354 * i for i in range(8)] + [None]:      # eight arrivals over a whole call of 2,048 tokens, at eight different places of a launch
+                Clock.now = 0.; e = fake.FakeEngine(vocab=2000, hidden_size=8, max_ctx=20000); pre, st = e.prefill, e.step; cost = lambda n: .049 if n <= 64 else .246
+                def prefill(q, t, **k): r = pre(q, t, **k); Clock.now += sum(cost(min(512, len(t) - a)) for a in range(0, len(t), 512)); return r
+                def many(I, **k): raise AssertionError("not expected here")
+                def step(I, **k): r = st(I, **k); Clock.now += .0075 * len(I); return r
+                e.prefill, e.step, e.prefill_many = prefill, step, many; s = S.Scheduler(e, TOK, snapshots=0, look=look); long = S.Chat(base[:8192], 5, seed=1, bare=True); short = S.Chat(base[:60], 5, seed=2, bare=True); s.submit(long); at = {}
+                while s.active or s.waiting:
+                    if wait is not None and "in" not in at and Clock.now >= wait: at["in"] = 1; s.submit(short)
+                    s.tick()
+                    for k, c in (("long", long), ("short", short)): c.made and at.setdefault(k, Clock.now)
+                s.pool.shutdown(); (late if wait is not None else whole).append(at["short"] - wait if wait is not None else at["long"])
+            out[look] = late, whole[0]
+        (a, x), (b, y) = out[2048], out[512]; check("look: a short question beside a long prompt that is read alone waits for one launch at most, not for four; the long prompt alone takes the same time", max(b) <= .246 + .049 + .001 and max(a) > .6 and abs(x - y) < 1e-6, f"first word, mean and longest: {sum(b) / 8:.3f} {max(b):.3f} s, before {sum(a) / 8:.3f} {max(a):.3f} s; times of released-4's launches")
+    finally: S.time = old
+    n = {}
+    for look in (2048, 512):
+        e = fake.FakeEngine(vocab=2000, hidden_size=8, max_ctx=20000); s = S.Scheduler(e, TOK, snapshots=0, look=look); c = S.Chat(base[:8192], 5, bare=True); pre = e.prefill
+        def once(q, t, **k): s.cancel(c); return pre(q, t, **k)
+        e.prefill = once; s.submit(c); drive(s, []); n[look] = e.pre
+    check("look: a chat that is cancelled while its prompt is read stops after one launch", n == {2048: 2048, 512: 512}, n)
+
+
+def t_first_steps():
+    """a chat that has just begun writes its first visible word before a long prompt goes on (FIRST steps); FIRST = 0 is the order of r5c6. Times are those of the card test of 27 Dec 2026: 185 ms for 512 tokens of a prompt; a short prompt 50 ms and a step 10 ms are estimates"""
+    old, was = S.time, S.FIRST; S.time = Clock(); say = enc("<|message_model|><|content_thinking|>") + TOK.encode("We look at the box and say what stands in it, one after the other.") + [END]; base = [t % 1900 + 3 for t in words(9000, 4)]
+    def world(first, **k):
+        """scheduler on an engine whose launches move the clock, and the list of its launches: ("read", tokens) | ("step", chats)"""
+        S.FIRST = first; Clock.now = 0.; e = fake.FakeEngine(max_ctx=20000, hidden_size=8, reply=fake.Script(say)); L = []; pre, many, st = e.prefill, e.prefill_many, e.step
+        def prefill(q, t, **k): r = pre(q, t, **k); Clock.now += .185 if len(t) > 256 else .05; L.append(("read", len(t))); return r
+        def together(I, **k): r = many(I, **k); Clock.now += .185 if max(len(t) for _, t in I) > 256 else .05; L.append(("read", tuple(len(t) for _, t in I))); return r
+        def step(I, **k): r = st(I, **k); Clock.now += .01; L.append(("step", len(I))); return r
+        e.prefill, e.prefill_many, e.step = prefill, together, step; return S.Scheduler(e, TOK, snapshots=0, **k), L
+    def word(c):
+        """is a visible word out?"""
+        while not c.events.empty(): c.seen = getattr(c, "seen", False) or c.events.get()[0] in ("think", "text")
+        return getattr(c, "seen", False)
+    try:
+        R = {}
+        for first in (0, 2):
+            F = []; order = set()
+            for j in range(8):
+                s, L = world(first); long = S.Chat(base[:8192], 5, bare=True); q = S.Chat(TOK.render([user(f"What stands in room {j}?")], effort="low"), 12); s.submit(long); wait = .5 + .1354 * j; at = None; assert C.start_kind(q.prompt) == "fresh"
+                while not word(q):
+                    if at is None and Clock.now >= wait: at = len(L); s.submit(q)
+                    s.tick()
+                F.append(Clock.now - wait); order.add(tuple((k, n if k == "step" or n == 512 else "short") for k, n in L[at:]))
+                [s.cancel(x) for x in (long, q)]; drive(s, [])
+            R[first] = F, order
+        (a, x), (b, y) = R[0], R[2]
+        check("first steps: the short prompt, two steps, and its first visible word is out, before the long prompt goes on", y == {(("read", "short"), ("step", 1), ("step", 1))}, y); check("first steps: with FIRST = 0 it is the order of r5c6: a launch of the long prompt lies between", x == {(("read", "short"), ("read", 512), ("step", 1), ("step", 1))}, x)
+        check("first steps: exactly one launch of 512 less to wait", all(abs(p - q - .185) < 1e-6 for p, q in zip(a, b)) and max(b) <= .185 + .05 + .02 + 1e-6, f"first visible word, mean and longest: {sum(b) / 8:.3f} {max(b):.3f} s, before {sum(a) / 8:.3f} {max(a):.3f} s")
+        Q = [[t % 1900 + 3 for t in words(n, n)] for n in (30, 41, 2500, 60, 75, 5000, 33, 900, 50)]; N = [150, 40, 30, 25, 60, 20, 12, 30, 40]; come = (0, 0, 10, 14, 18, 25, 30, 34, 45)
+        def mixed(first, snaps, guesser=None):
+            S.FIRST = first; Clock.now = 0.; e = fake.FakeEngine(vocab=2000, hidden_size=8, max_ctx=20000); s = S.Scheduler(e, TOK, guesser, snapshots=snaps); c = [S.Chat(p, n, temperature=(0, .8, 1.1)[i % 3], top_p=(1, .9)[i % 2], seed=i, bare=True) for i, (p, n) in enumerate(zip(Q, N))]; ticks = 0; todo = list(zip(come, c))
+            while todo or s.active or s.waiting:
+                while todo and todo[0][0] <= ticks: s.submit(todo.pop(0)[1])
+                s.tick(); ticks += 1; Clock.now += .02
+            s.pool.shutdown(); return [x.known for x in c], [x[:3] if x[0] != "many" else x for x in e.log], s, c
+        for snaps in (0, 64):
+            a, A, s0, _ = mixed(0, snaps); b, B, s1, _ = mixed(2, snaps); g = NeedsStates(a); d, _, s2, c = mixed(2, snaps, g)
+            check(f"first steps: {snaps} snapshots: nine chats that come one after the other: another order of launches, the same text for every chat, the guesser gets the right states", a == b == d and A != B and s0.totals["failed"] == s1.totals["failed"] == s2.totals["failed"] == 0 and not any(x.mute for x in c) and s2.totals["right"] > 0, f"{s2.totals['right']} right")
+        T = {}
+        for first in (0, 2):                                                                  # a new short question as soon as one is done, for ever
+            s, L = world(first); long = S.Chat(base[:8192], 5, bare=True); s.submit(long); begun = 0; live = []; extra = 0; worst = 0
+            while not long.made:
+                live = [x for x in live if x.state != "done"]
+                while len(live) < 6: live.append(S.Chat(TOK.render([user(f"n{begun}")], effort="low"), 12)); s.submit(live[-1]); begun += 1
+                m, owed = len(L), s.owed; s.tick(); extra += len(L) > m and L[-1][0] == "step" and owed <= 0; assert begun < 2000, "the long prompt starves"
+            i = [k for k, (w, n) in enumerate(L) if w == "read" and (n == 512 or isinstance(n, tuple) and 512 in n)]; T[first] = Clock.now, len(i), sum(w == "read" for w, _ in L) - len(i), extra, begun; [s.cancel(x) for x in [long, *live]]; drive(s, [])
+        t, own, others, extra, begun = T[2]; check("first steps: short questions without end: a prompt of 8,192 tokens is through after its 16 launches and at most 16 of others, with at most FIRST steps more for every question", own == 16 and others <= 16 and extra <= S.FIRST * begun and t <= 16 * .185 * 1.5 + others * .05 + extra * .01 + 32 * .01, f"{t:.2f} s, {others} launches of others, {begun} questions, {extra} steps out of turn; with the order of r5c6 {T[0][0]:.2f} s, {T[0][2]} launches of others")
+    finally: S.time, S.FIRST = old, was
 
 
 def t_guessed_end():
@@ -886,16 +1186,28 @@ def closed(o):
 
 
 def t_command():
-    h = serve_help(); check("command line: the help offers only the 16-bit history of this release", "[--kv {auto,fp16}]" in h and "not in this release" in h and "Powered by Neutrino" in h)
-    p = {k: subprocess.run([sys.executable, "-m", "cuda_engine.serve", "--fake", "--kv", k], capture_output=True, text=True, timeout=60) for k in ("balanced", "precise", "compact")}; check("command line: --kv balanced, precise and compact get the ordinary error for an unknown value", all(x.returncode == 2 and f"invalid choice: '{k}'" in x.stderr for k, x in p.items()), p["compact"].stderr.strip()[-100:])
+    h = serve_help(); check("command line: the help offers 16 bits and precise as history, and says that precise is not the same", "[--kv {auto,fp16,precise}]" in h and "close to those of 16 bits" in " ".join(h.split()) and "Powered by Neutrino" in h)
+    check("command line: the card draws unless --no-card-draw is given, and the help says what that changes", serve.options(["--fake"]).card_draw and not serve.options(["--fake", "--no-card-draw"]).card_draw and "--no-card-draw" in h and "the same seed gives another text than with --no-card-draw, with the same odds" in h)
+    p = {k: subprocess.run([sys.executable, "-m", "cuda_engine.serve", "--fake", "--kv", k], capture_output=True, text=True, timeout=60) for k in ("balanced", "compact")}; check("command line: --kv balanced and compact get the ordinary error for an unknown value", all(x.returncode == 2 and f"invalid choice: '{k}'" in x.stderr for k, x in p.items()), p["compact"].stderr.strip()[-100:])
     a = serve.options(["--model", "x", "--kv", "fp16", "--spec", "off", "--ctx", "64k", "--port", "18001"]); check("command line of the plan", (a.kv, a.spec, a.hot_experts, a.ctx, a.port, a.host) == ("fp16", "off", 0, 65536, 18001, "127.0.0.1"))
     p = [subprocess.run([sys.executable, "-m", "cuda_engine.serve", "--fake", *o], capture_output=True, text=True, timeout=60) if closed(o) else None for o in (["--spec", "moe-budget"], ["--hot-experts", "0.15"])]; check("command line: moe-budget and hot experts, both measured and dropped, are refused with the reason", all(x and x.returncode == 2 and "is closed" in x.stderr for x in p) and "moe-budget" not in h and "hot-experts" not in h)
     p = subprocess.Popen([sys.executable, "-m", "cuda_engine.serve", "--fake", "--port", "18098"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); l = p.stdout.readline(); c = http.client.HTTPConnection("127.0.0.1", 18098, timeout=60); c.request("POST", "/v1/chat/completions", json.dumps(dict(messages=[user("hi")]))); r = json.load(c.getresponse()); c.close(); p.terminate(); o = p.communicate(timeout=30)[0]
     check("python -m cuda_engine.serve --fake: starts, answers, stops cleanly", "ready" in l and r["choices"][0]["message"]["content"].startswith("Hello from the fake engine") and p.returncode == 0 and "stopped" in o, o.strip()[-200:])
+    def begin(*o):                      # what a start with these options says up to its line "start: ", and the history /health names
+        p = subprocess.Popen([sys.executable, "-m", "cuda_engine.serve", "--fake", "--port", "0", *o], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); L = []
+        for l in p.stdout:
+            L.append(l.rstrip())
+            if l.startswith("start: "): break
+        try: c = http.client.HTTPConnection("127.0.0.1", int(L[0].split("/v1")[0].rsplit(":", 1)[1]), timeout=60); c.request("GET", "/health"); h = json.load(c.getresponse())["history"]; c.close()
+        finally: p.terminate(); p.communicate(timeout=30)
+        return L, h
+    B = {k: begin(*o) for k, o in (("auto", ()), ("fp16", ("--kv", "fp16")), ("precise", ("--kv", "precise")))}; L = B["precise"][0]
+    check("the start message names a history that is not 16 bit on one line of its own and says nothing at 16 bit; /health names the same", all(h == k for k, (_, h) in B.items()) and [l for l in L if "history" in l] == ["history: precise, old tokens with 4 bits. Answers are close to those of 16 bits but not the same"] and len(L) == 3 and L[-1].startswith("start: ") and all(len(B[k][0]) == 2 and "history" not in " ".join(B[k][0]) for k in ("auto", "fp16")), B)
 
 
 if __name__ == "__main__":
     T = {k[2:]: v for k, v in list(globals().items()) if k.startswith("t_")}
+    if sys.argv[1:2] == ["with_card_draw"]: CARD = True; sys.argv.pop(1); d = S.Scheduler.__init__; assert d.__code__.co_varnames[d.__code__.co_argcount - 1] == "card_draw"; d.__defaults__ = (*d.__defaults__[:-1], True); print("every scheduler of this run has card_draw on, unless a test says otherwise")
     for k in sys.argv[1:] or [k for k in T if k != "long_same"]:                             # long_same takes minutes: a part of its own in run_all
         t0 = time.time()
         try: T[k]()

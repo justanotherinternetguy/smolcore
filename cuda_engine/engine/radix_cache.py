@@ -4,6 +4,7 @@ A radix tree over token ids. The keys and values of full-attention layers could 
 for the END of what a sequence has read. So a place in the tree can be resumed only where a SNAPSHOT was kept: a blob made with Engine.save. Its rings lie in CPU memory (at most `limit` bytes), the sealed
 pages of a long text stay on the card, shared. With it lie the hidden states of the last tokens (`states`, fp16, CPU), if the guesser needs them: a resumed chat then guesses as well as a fresh one.
 Because an engine sequence can be rewound by 16 tokens, a snapshot also serves every place up to 16 tokens before its end.
+An engine with read_skip (docs/READ_SKIP.md) has read only the last 20 prompt tokens before a snapshot in full. A prompt that ends before the snapshot does would have others among its own last 20: such a snapshot is not used for it.
 Where the scheduler keeps snapshots:
   system  end of the system text and tools (before the line with the thinking effort, which may change)       shared by all chats of one program
   turn    end of a prompt, and end of the model's answer                                                       the next message of the same chat. Clients usually do not send the thinking
@@ -43,15 +44,17 @@ class RadixCache:
             at = k; path.append(k)
         return path, at.depth, None
 
-    def find(self, tokens, kv="auto"):
-        """the best start for a prompt -> (engine sequence of its own, tokens already read, node to give to release(); known(node, n) has its states) or (None, 0, None). At least one token is left to read. May raise EngineFull."""
+    def find(self, tokens, kv="auto", end=None):
+        """the best start for a prompt -> (engine sequence of its own, tokens already read, node to give to release(); known(node, n) has its states) or (None, 0, None). At least one token is left to read. end: where the prompt ends, if tokens has more than the prompt. May raise EngineFull."""
         t = np.asarray(tokens, np.int64); self.clock += 1; self.lookups += 1; path, c, part = self._walk(t); best = None
         look = [(k, k.depth) for k in path]; near = [(part, c)] if part else []; near += [(k, p.depth) for p in path for k in p.kids.values() if k is not part]
         while near:                                                                             # snapshots a little beyond the common part (its length: n) can be rewound
             k, n = near.pop(); look.append((k, n))
             if k.depth < n + REWIND: near += [(q, n) for q in k.kids.values()]
+        far = (len(t) if end is None else end) if getattr(self.e, "read_skip", 0) else 1 << 62
         for k, n in look:
             n = min(n, len(t) - 1)
+            if n < k.depth > far: continue
             if k.seq is not None and n > 0 and n >= k.high - REWIND and (best is None or n > best[1]): best = k, n
         if best is None: return None, 0, None
         k, n = best; s = self.e.load(k.seq, n); k.used = self.clock; k.refs += 1; self.hits += 1; self.saved += n; return s, n, k

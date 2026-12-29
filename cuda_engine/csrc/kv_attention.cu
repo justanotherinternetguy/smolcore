@@ -13,25 +13,39 @@
 //   new tokens go through the rounding of the store before they are read. So the numbers of a token do not depend on how many tokens or chats share its step (tests/test_kv.py widths). With 16-bit history prompt pieces keep them too (test_kv cuts); with coded history the cuts decide what is already sealed.
 // Rounding: q / sqrt(128), rel and the softmax weights go in as two fp16 halves, x = fp16(x) + fp16(x - fp16(x)); they are so small that at most 2^-25 is lost. bank holds 16-bit numbers. Bias and all sums stay in fp32.
 //   One rounding to fp16 instead costs, on real queries at 16,384 tokens: q 8e-5, bias (rel, and the product a second time) 4e-5, weights 2e-5 of the attention output. Now the median is about 1e-6 against fp64 with the same history (tests/test_kv.py exact).
-// Keys and values are kept in fp16. NEAR > 0: a query at position t reads those of the tokens t - NEAR + 1 .. t with their lost halves too, new ones from k, v, older ones from the ring `near`: chosen by distance, so still the
-//   same bits for every width and every cut of the prompt. Tokens before runs[7] have none (the sequence went back by more than NEAR tokens, see kv_cache.truncate). Layers with coarser stores do without.
+// NEAR > 0: a query at position t reads those of the tokens t - NEAR + 1 .. t exactly, with what the store loses (fp16 halves) added: new ones from k, v, older ones from the ring `near`: chosen by distance, so still the
+//   same bits for every width and every cut of the prompt. Tokens before runs[7] have none (the sequence went back by more than NEAR tokens, see kv_cache.truncate). int8 stores have the ring too: on real
+//   queries it takes the error of a sliding layer from 7.4e-3 to 2.5e-3 (32 tokens; mean of 14 layers, CPU). int4 and coded history: not built.
 // Limit of prompt pieces (65,536 tokens of history, 2,048 new, RTX 5070, kernel with parts taken out): the mma alone 27 ms a full layer, all of it 39 ms with fp16 history, 50 ms with 2-bit codes. So no form of history can make reading more than 1.45x as fast.
 // Own code. Ideas: online softmax over split tokens (FlashAttention, FlashDecoding), last block merges (LoopKV, arXiv:2611.04137), rotated basis and fused decoding (SealKV, arXiv:2612.02036).
-// build: PIECE=0 GP=1 WIN=1 CODEC=0 TQ=0 NEAR=32 CHUNKS=10
-// build: PIECE=0 GP=1 WIN=1 CODEC=1 TQ=0 CHUNKS=10
-// build: PIECE=0 GP=1 WIN=1 CODEC=2 TQ=0 CHUNKS=10
-// build: PIECE=0 GP=1 ONE=1 WIN=1 CODEC=0 TQ=0 NEAR=32 CHUNKS=10
-// build: PIECE=0 GP=1 WIN=0 CODEC=0 TQ=0 NEAR=32 CHUNKS=46
-// build: PIECE=0 GP=1 ONE=1 WIN=0 CODEC=0 TQ=1 KC=2 KF=2 VC=2 VF=1 CHUNKS=46
-// build: PIECE=0 GP=3 WIN=0 CODEC=0 TQ=1 KC=4 KF=1 VC=3 VF=2 CHUNKS=46
-// build: PIECE=0 GP=1 WIN=0 CODEC=0 TQ=1 KC=4 KF=2 VC=1 VF=0 CHUNKS=46
-// build: PIECE=0 GP=1 WIN=0 CODEC=0 TQ=2 KC=4 KS=2 VC=8 VS=1 VP=1 CHUNKS=46
-// build: PIECE=1 GP=1 WIN=1 CODEC=0 TQ=0 NEAR=32 CHUNKS=1
-// build: PIECE=1 GP=1 WIN=1 CODEC=1 TQ=0 CHUNKS=1
-// build: PIECE=1 GP=1 WIN=1 CODEC=2 TQ=0 CHUNKS=1
-// build: PIECE=1 GP=1 WIN=0 CODEC=0 TQ=0 NEAR=32 CHUNKS=1
-// build: PIECE=1 GP=1 WIN=0 CODEC=0 TQ=1 KC=2 KF=2 VC=2 VF=1 CHUNKS=1
-// build: PIECE=1 GP=1 WIN=0 CODEC=0 TQ=2 KC=4 KS=2 VC=8 VS=1 VP=1 CHUNKS=1
+// build: PIECE=0 GP=1 ONE=1 CHUNKS=6 WIN=1 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=1 ONE=0 CHUNKS=6 WIN=1 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=2 ONE=0 CHUNKS=6 WIN=1 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=3 ONE=0 CHUNKS=6 WIN=1 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=1 GP=1 CHUNKS=1 WIN=1 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=1 ONE=1 CHUNKS=12 WIN=0 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=1 ONE=0 CHUNKS=12 WIN=0 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=2 ONE=0 CHUNKS=12 WIN=0 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=3 ONE=0 CHUNKS=12 WIN=0 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=1 GP=1 CHUNKS=1 WIN=0 CODEC=0 TQ=0 NEAR=32
+// build: PIECE=0 GP=1 ONE=1 CHUNKS=10 WIN=1 CODEC=1 TQ=0 NEAR=32 -fmad=false
+// build: PIECE=0 GP=1 ONE=0 CHUNKS=10 WIN=1 CODEC=1 TQ=0 NEAR=32 -fmad=false
+// build: PIECE=0 GP=2 ONE=0 CHUNKS=10 WIN=1 CODEC=1 TQ=0 NEAR=32 -fmad=false
+// build: PIECE=0 GP=3 ONE=0 CHUNKS=10 WIN=1 CODEC=1 TQ=0 NEAR=32 -fmad=false
+// build: PIECE=1 GP=1 CHUNKS=1 WIN=1 CODEC=1 TQ=0 NEAR=32 -fmad=false
+// build: PIECE=0 GP=1 ONE=1 CHUNKS=46 WIN=0 CODEC=0 TQ=1 KC=3 KF=2 VC=3 VF=2 -fmad=false
+// build: PIECE=0 GP=1 ONE=0 CHUNKS=46 WIN=0 CODEC=0 TQ=1 KC=3 KF=2 VC=3 VF=2 -fmad=false
+// build: PIECE=0 GP=2 ONE=0 CHUNKS=46 WIN=0 CODEC=0 TQ=1 KC=3 KF=2 VC=3 VF=2 -fmad=false
+// build: PIECE=0 GP=3 ONE=0 CHUNKS=46 WIN=0 CODEC=0 TQ=1 KC=3 KF=2 VC=3 VF=2 -fmad=false
+// build: PIECE=1 GP=1 CHUNKS=1 WIN=0 CODEC=0 TQ=1 KC=3 KF=2 VC=3 VF=2 -fmad=false
+// build: PIECE=0 GP=1 WIN=1 CODEC=2 TQ=0 CHUNKS=10 -fmad=false
+// build: PIECE=0 GP=1 ONE=1 WIN=0 CODEC=0 TQ=1 KC=2 KF=2 VC=2 VF=1 CHUNKS=46 -fmad=false
+// build: PIECE=0 GP=3 WIN=0 CODEC=0 TQ=1 KC=4 KF=1 VC=3 VF=2 CHUNKS=46 -fmad=false
+// build: PIECE=0 GP=1 WIN=0 CODEC=0 TQ=1 KC=4 KF=2 VC=1 VF=0 CHUNKS=46 -fmad=false
+// build: PIECE=0 GP=1 WIN=0 CODEC=0 TQ=2 KC=4 KS=2 VC=8 VS=1 VP=1 CHUNKS=46 -fmad=false
+// build: PIECE=1 GP=1 WIN=1 CODEC=2 TQ=0 CHUNKS=1 -fmad=false
+// build: PIECE=1 GP=1 WIN=0 CODEC=0 TQ=1 KC=2 KF=2 VC=2 VF=1 CHUNKS=1 -fmad=false
+// build: PIECE=1 GP=1 WIN=0 CODEC=0 TQ=2 KC=4 KS=2 VC=8 VS=1 VP=1 CHUNKS=1 -fmad=false
 #include "kv_codec.cuh"
 #ifndef ONE
 #define ONE 0                                                                // 1: all rows of a warp belong to one query (m = 1)
@@ -102,9 +116,10 @@ template <int KIND> __device__ __forceinline__ void as_stored(float* x) {       
   UN for (int i = 0; i < 16; i++) x[i] = KIND == 1 ? st * (float)max(-127, min(127, (int)rintf(x[i] * inv))) : st * ((float)max(0, min(15, (int)floorf(x[i] * inv) + 8)) - 7.5f); }
 struct Plain {                                                               // tokens outside sealed blocks: from the store, or new ones from k, v
   const float *k, *v; const u8* store; const u16* scale; Run R; int h, end; size_t kb; const u16* near;
-  __device__ __forceinline__ void lost(int p, int li, int z, u32* o) const {  // what fp16 lost of 16 coordinates of the key (z = 0) or value of token p; 0 if it is not known
-    if (p >= R.P && p < end) { const float* s = (z ? v : k) + ((size_t)(R.row + p - R.P) * NKV + h) * D + li * 16; UN for (int i = 0; i < 8; i++) o[i] = rest(s[2 * i], s[2 * i + 1], two(s[2 * i], s[2 * i + 1])); }
-    else if (p >= max(R.low, max(0, R.P - LN)) && p < end) half16((const u8*)(near + (((size_t)(R.slot * 2 + z) * NKV + h) * LN + p % LN) * D + li * 16), o); else UN for (int i = 0; i < 8; i++) o[i] = 0; }
+  __device__ __forceinline__ void lost(int p, int li, int z, u32* o) const {  // what the store lost of 16 coordinates of the key (z = 0) or value of token p; 0 if it is not known
+    if constexpr (CODEC == 1) { const bool fresh = p >= R.P && p < end; if (__any_sync(~0u, fresh)) { const float* s = (z ? v : k) + ((size_t)(fresh ? R.row + p - R.P : 0) * NKV + h) * D + li * 16; u32 a[8]; loss<16>(s, a); if (fresh) UN for (int i = 0; i < 8; i++) o[i] = a[i]; } if (fresh) return; }
+    else if (p >= R.P && p < end) { const float* s = (z ? v : k) + ((size_t)(R.row + p - R.P) * NKV + h) * D + li * 16; UN for (int i = 0; i < 8; i++) o[i] = rest(s[2 * i], s[2 * i + 1], two(s[2 * i], s[2 * i + 1])); return; }
+    if (p >= max(R.low, max(0, R.P - LN)) && p < end) half16((const u8*)(near + (((size_t)(R.slot * 2 + z) * NKV + h) * LN + p % LN) * D + li * 16), o); else UN for (int i = 0; i < 8; i++) o[i] = 0; }
   __device__ __forceinline__ void one(int p, int li, u32* ok, u32* ov) const {
     const bool fresh = p >= R.P, in = p < end && p >= 0 && (fresh || !WIN || p >= R.P - 1040); const int j = in && !fresh ? place(p) : 0; const size_t vb = kb + (size_t)NKV * RN, f = ((size_t)(in && fresh ? R.row + p - R.P : 0) * NKV + h) * D + li * 16;
     UN for (int z = 0; z < 2; z++) { u32* o = z ? ov : ok; const size_t b = (z ? vb : kb) + j; const float* s = (z ? v : k) + f;
@@ -211,7 +226,8 @@ extern "C" __global__ void attend(ARGS, float* part, int* cnt) {
   if (c == 0 && f == 0) for (int n = w; n < R.n; n += NW) { const int j = place(R.P + n); const size_t o = ((size_t)(R.row + n) * NKV + h) * D + lane * 4;
     UN for (int z = 0; z < 2; z++) { const float* src = (z ? v : k) + o; const size_t b = L.kb + (size_t)z * NKV * RN + j; float X[4]; UN for (int i = 0; i < 4; i++) X[i] = src[i];
       if constexpr (ROT) rot<4>(X, lane); put<CODEC>(store + b * VB, scale + b, lane, X);
-      if (NEAR) { const u32 a = two(X[0], X[1]), e = two(X[2], X[3]); *(uint2*)&near[(((size_t)(R.slot * 2 + z) * NKV + h) * LN + (R.P + n) % LN) * D + lane * 4] = make_uint2(rest(X[0], X[1], a), rest(X[2], X[3], e)); } } }
+      if constexpr (CODEC == 1) { if (NEAR) { u32 a[2]; loss<4>(X, a); *(uint2*)&near[(((size_t)(R.slot * 2 + z) * NKV + h) * LN + (R.P + n) % LN) * D + lane * 4] = make_uint2(a[0], a[1]); } }
+      else if (NEAR) { const u32 a = two(X[0], X[1]), e = two(X[2], X[3]); *(uint2*)&near[(((size_t)(R.slot * 2 + z) * NKV + h) * LN + (R.P + n) % LN) * D + lane * 4] = make_uint2(rest(X[0], X[1], a), rest(X[2], X[3], e)); } } }
 }
 #else
 extern "C" __global__ void attend(ARGS) {
