@@ -12,7 +12,7 @@
 
 measured through the server with top_p 1, both versions in turn, two starts each. reading is the time to the first word (median of 5 prompts), writing is 4 answers of 400 tokens.
 
-the numbers below are from my earlier tests of the engine, with Neutrino-2 on an RTX 5070. "the last internal version" is one i never published, so those gains are not measured against 0.4.0.
+the numbers below are from our earlier tests of the engine, with Neutrino-2 on an RTX 5070. "the last internal version" is one we never published, so those gains are not measured against 0.4.0.
 
 ### without switching anything on
 - **reading a prompt takes 29 to 47 % less time** than with the version 0.4.0 was made from:
@@ -35,13 +35,13 @@ the numbers below are from my earlier tests of the engine, with Neutrino-2 on an
 - `--read-skip 1`: reads prompts 1.6 to 2.1 % faster for about 330 MB more memory ([docs](cuda_engine/docs/READ_SKIP.md))
 
 ### fixed
-- 2 and 3 parallel chats: 0.4.0 had a new fix for a memory bug there. i have now run both with smoltrino, and every chat wrote the same text as it does alone.
+- 2 and 3 parallel chats: 0.4.0 had a new fix for a memory bug there. we have now run both with smoltrino, and every chat wrote the same text as it does alone.
 - `pip install ".[test]"` installs what the tests need.
 
 ### good to know before you update
 - **the same seed gives another text than in 0.4.0** above temperature 0. the odds are the same. even at temperature 0 a text can differ, because the numbers inside are not bit for bit the same.
 - the first start compiles new kernels, so it takes longer once.
-- the repetition penalty (off by default) costs about 1.7 % speed with 8 chats, more than i wanted.
+- the repetition penalty (off by default) costs about 1.7 % speed with 8 chats, more than we wanted.
 - a text continued from a remembered prompt can differ from one read from scratch: 2 of 72 did, both at temperature .8.
 
 ## 0.4.0

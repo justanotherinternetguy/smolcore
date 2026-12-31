@@ -25,8 +25,8 @@ dependencies = [
 test = ["jsonschema"]
 
 [project.urls]
-Homepage = "https://internetguy.dev/smoltrino.html"
-Repository = "https://github.com/justanotherinternetguy/smolcore"
+Homepage = "https://therodentcompany.org/smoltrino/"
+Repository = "https://github.com/therodentcompany/smolcore"
 
 [project.scripts]
 smolcore = "cuda_engine.serve:main"

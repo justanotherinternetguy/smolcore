@@ -50,7 +50,7 @@ def find_side(path):
     near = Path(path).absolute().parent / "smolcore_side.pt"
     if near.is_file(): return near
     if SIDE.is_file(): return SIDE
-    raise FileNotFoundError(f"{near} is missing. It comes with the smoltrino weights: huggingface.co/interwebguy/smoltrino")
+    raise FileNotFoundError(f"{near} is missing. It comes with the smoltrino weights: huggingface.co/therodentcompany/smoltrino")
 class Raw:
     def __init__(s, path=SRC, device="cpu", side=None):
         side = side or find_side(path)

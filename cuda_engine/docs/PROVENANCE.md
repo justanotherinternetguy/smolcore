@@ -68,5 +68,5 @@ Papers used for methods (no code taken unless a file says so): QTIP 2406.11235, 
 - Anything that uses Neutrino-2's outputs or activations to train a model that is not itself a Derivative (section 4.1). A drafter attached to Neutrino-2 is a Derivative and stays under the same licence.
 - Exam data and stored answers in `results/`.
 - `docs/OWNERS.md`, `docs/RULES.md` and `docs/DESIGN.md`: working papers with agent ids and names of machines and users (decided by the lead, 26 Dec 2026). They stay in the working sets and the Git repository.
-- This list is about the code repository. The smoltrino weights and `smolcore_side.pt` (the same file as `results/ncore_side.pt`) are published separately, under the Fermion Community License 1.1: huggingface.co/interwebguy/smoltrino.
+- This list is about the code repository. The smoltrino weights and `smolcore_side.pt` (the same file as `results/ncore_side.pt`) are published separately, under the Fermion Community License 1.1: huggingface.co/therodentcompany/smoltrino.
 - `one_plus_exp` in csrc/fused_moe_gemv.cu (27 Dec 2026): 1 + e^x with one rounding. The steps and constants are those the CUDA compiler itself produces for `1.f + expf(x)` in our own source, read from the PTX of our own build; written out so that the prompt kernels keep their bits when the compiler may no longer choose the rounding.
